@@ -44,6 +44,7 @@ static esp_err_t esp_netif_get_ip_info(esp_netif_t*p,esp_netif_ip_info_t*i){(voi
 #define HTTPD_RESP_USE_STRLEN -1
 #define XZ_ERROR 3
 #define XZ_SETUP 4
+#define XZ_RECONNECT_WIFI 5
 #define pdTRUE 1
 static esp_netif_t *sta,*ap;
 static httpd_handle_t http;
@@ -126,6 +127,7 @@ static void phone_handoff(void){
  wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_AP_STACONNECTED,&second);
  wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_AP_STADISCONNECTED,&left);
  wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_AP_STADISCONNECTED,NULL);
+ assert(portal_clients==2); // The second phone can still configure, even after a duplicate leave.
  assert(ap&&http&&!stops&&!dns_stops&&disconnects==disconnect_calls);
  assert(connected==got_ip&&connecting==wifi_connecting&&failed==connect_failed&&ready==credentials_ready);
  assert(outcome==portal_outcome&&!memcmp(&saved,&pending,sizeof pending));
@@ -134,6 +136,20 @@ static void phone_handoff(void){
  assert(!portal_redirect(&probe,404)&&probe.code==303&&actions==phone_actions);
 }
 static void portal_dns_poll(void){
+ if(manual_case==14){
+  if(!portal_clients && !submitted){wifi_event_ap_staconnected_t e={.aid=1};wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_AP_STACONNECTED,&e);submitted=1;}
+  else if(portal_clients && submitted==1){wifi_event_ap_stadisconnected_t e={.aid=1,.reason=8};wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_AP_STADISCONNECTED,&e);submitted=2;scenario=0;}
+  return;
+ }
+ if(manual_case==12){if(attempts>=2)scenario=0;return;} // Hotspot switched on after boot.
+ if(manual_case==13 && !submitted){
+  if(attempts<2)return;
+  if(!portal_clients){wifi_event_ap_staconnected_t e={.aid=1};wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_AP_STACONNECTED,&e);return;}
+  if(wifi_connecting)return;
+  assert(!strcmp((char*)active.sta.ssid,"B")&&ap&&http);expect_state("idle","none");
+  scenario=0;httpd_req_t req=post("{\"ssid\":\"A\",\"password\":\"12345678\"}");
+  assert(req.code==202);submitted++;return;
+ }
  if(manual_case==8 && now<3600000){
   assert(ap&&http&&!stop&&!disk_size&&!attempts&&!submitted);
   if(now==300000||now==600000){unsigned before=phone_actions;expect_state("idle","none");phone_handoff();assert(before==phone_actions);}
@@ -222,15 +238,20 @@ int main(void){
  sleep_started=false;
  cancel=true;httpd_req_t closed_scan={0};
  assert(!portal_networks(&closed_scan)&&closed_scan.code==503&&before==phone_actions);cancel=false;
- for(manual_case=0;manual_case<12;manual_case++){
+ for(manual_case=0;manual_case<=14;manual_case++){
   portal_scan_release();
   welcome_calls=0;
   reset(manual_case==1?1:manual_case==3?2:manual_case==4?4:manual_case==7?8:0);
+  if(manual_case>=12)scenario=2;
   disk_size=0;memset(&legacy,0,sizeof legacy);memset(&driver_saved,0,sizeof driver_saved);commit_fail=manual_case==2||manual_case==6;if(manual_case==6||manual_case==11){memcpy(legacy.sta.ssid,"B",1);memcpy(legacy.sta.password,"12345678",8);}
   submitted=failures_seen=success_polls=stops=ap_destroyed=dns_stops=registered=apple_probes=0;connected_seen=stop_at=0;
-  char hotspot[32],password[12];bool ok=xz_wifi_open(manual_case!=6 && manual_case!=10 && manual_case!=11,&stop,status,hotspot,password);
+  if(manual_case>=12)memcpy(legacy.sta.ssid,"B",1);
+  char hotspot[32],password[12];bool ok=xz_wifi_open(manual_case!=6 && manual_case!=10 && manual_case<11,&stop,status,hotspot,password);
   assert(welcome_calls==(unsigned)(manual_case==10));
   if(manual_case==11){assert(ok && !registered && !submitted && attempts==1);continue;}
+  if(manual_case==12){assert(ok && attempts==2 && !submitted && !portal_clients && !ap && !http);continue;}
+  if(manual_case==13)assert(submitted==1 && attempts==3 && portal_clients && active.sta.ssid[0]=='A');
+  if(manual_case==14){assert(ok && attempts==2 && submitted==2 && !portal_clients && !http && active.sta.ssid[0]=='B');continue;}
   if(manual_case==4){assert(!ok&&stop&&now<=200&&!stops);continue;}
   if(manual_case==9){assert(!ok&&stop&&now>=600000&&now<=600100&&!attempts);continue;}
   assert(ok&&registered==1&&apple_probes==2&&stops==1&&ap_destroyed==1&&dns_stops==1&&!http&&!ap&&!portal_scan);
@@ -238,7 +259,15 @@ int main(void){
   if(manual_case==8)assert(now>=3604000&&submitted==1&&attempts==1);
   assert(failures_seen==(unsigned)(manual_case==1||manual_case==2||manual_case==3||manual_case==5||manual_case==6||manual_case==7));
  }
- puts("portal HTTP/worker: phone handoff preserves AP/credentials/router state, background probes do not refresh sleep, nonblocking scan, cache/retry/cancel/timeout, 4s AP grace PASS");
+ unsigned old_sets=sets,old_commits=commits;
+ reset(0);net_started=true;ap=NULL;active.sta.ssid[0]='B';wifi_connecting=true;connect_failed=true;
+ disconnect_waiting=true;xz_wifi_standby_reconnect();assert(!attempts && connect_failed);
+ disconnect_waiting=false;ap=(void *)2;xz_wifi_standby_reconnect();assert(!attempts && connect_failed);
+ ap=NULL;xz_wifi_standby_reconnect();xz_wifi_standby_reconnect();assert(attempts==1 && !connect_failed);
+ driver_active=false;wifi_event_sta_disconnected_t lost={.reason=WIFI_REASON_NO_AP_FOUND};
+ wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&lost);
+ xz_wifi_standby_reconnect();assert(attempts==2 && !connect_failed && sets==old_sets && commits==old_commits);
+ puts("portal HTTP/worker: phone handoff, saved-network recovery after a visit, bounded standby retries, nonblocking scan and sleep PASS");
 }
 '''
 class WifiHttpTest(unittest.TestCase):

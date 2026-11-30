@@ -26,6 +26,7 @@ class XiaozhiPreferencesTest(unittest.TestCase):
 #include <stdint.h>
 #include <stdatomic.h>
 #include <string.h>
+#define XZ_CONSOLE_VERSION "2.1.0.123"
 #define ESP_OK 0
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
@@ -33,7 +34,8 @@ class XiaozhiPreferencesTest(unittest.TestCase):
 #define taskEXIT_CRITICAL(x) ((void)0)
 typedef int nvs_handle_t;
 typedef struct {unsigned (*get_volume)(void*);bool (*set_volume)(void*,unsigned);void *user;} xz_config_t;
-typedef struct {unsigned avatar,volume;bool natural_interrupt,output_active;} xz_view_t;
+typedef struct {unsigned avatar,volume;bool natural_interrupt,output_active,update_available;const char *firmware_version;} xz_view_t;
+static bool xz_update_available(void){return true;}
 static bool xiaozhi_output_active(void){return false;}
 enum { XZ_AVATARS=3 };
 static xz_config_t config;
@@ -56,6 +58,7 @@ static bool volume_set(void*u,unsigned value){assert(u==(void*)1);volume_calls++
 int main(void){
  xz_config_t c={0};xz_view_t out;xiaozhi_init(&c);xiaozhi_snapshot(&out);
  assert(!out.natural_interrupt&&out.avatar==0&&out.volume==95);
+ assert(!strcmp(out.firmware_version,XZ_CONSOLE_VERSION)&&out.update_available);
  assert(xiaozhi_set_natural_interrupt(false)&&writes==0);
  open_fail=true;assert(!xiaozhi_set_natural_interrupt(true)&&writes==0);open_fail=false;
  set_fail=true;assert(!xiaozhi_set_natural_interrupt(true)&&commits==0);set_fail=false;
@@ -81,11 +84,13 @@ int main(void){
 #include <assert.h>
 #include <stdbool.h>
 static struct {unsigned volume;} s_profile={95};
-static int s_au;
+#include <stdatomic.h>
+typedef struct { atomic_uint volume; } fixture_audio_t;
+static fixture_audio_t s_au={95};
 static unsigned writes,applies,effective=95;
 static bool fail_save;
 static bool save_profile(void){writes++;return !fail_save;}
-static void audio_service_set_volume(int*a,unsigned volume){assert(a==&s_au);applies++;effective=volume;}
+static void audio_service_set_volume(fixture_audio_t*a,unsigned volume){assert(a==&s_au);applies++;effective=volume;a->volume=volume;}
 '''
         cases = r'''
 int main(void){

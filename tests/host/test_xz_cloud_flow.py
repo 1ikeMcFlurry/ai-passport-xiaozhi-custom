@@ -30,8 +30,9 @@ static int64_t esp_timer_get_time(void){return now*1000;}
 static void vTaskDelay(unsigned n){now+=n;if(scenario==3||scenario==7)stop=true;}
 static void esp_sntp_setoperatingmode(int n){(void)n;}
 static void esp_sntp_setservername(int n,const char *s){(void)n;(void)s;}
-static void esp_sntp_init(void){}
-static time_t fake_time(time_t *out){time_t t=scenario==7?0:1800000000;if(out)*out=t;return t;}
+static unsigned clock_starts;
+static void esp_sntp_init(void){assert(!sntp_started);clock_starts++;}
+static time_t fake_time(time_t *out){time_t t=(scenario==7||scenario==11)?0:1800000000;if(out)*out=t;return t;}
 #define time fake_time
 void xz_identity(char mac[18],char uuid[37]){strcpy(mac,"00:00:00:00:00:00");strcpy(uuid,"00000000-0000-0000-0000-000000000000");}
 static const struct {const char *version,*idf_ver;} app={"test","test"};
@@ -81,6 +82,11 @@ int main(void){
  assert(!xz_cloud_config(&stop,status,code)&&calls==1&&!errors);stop=false;
  scenario=7;calls=binds=errors=0;now=0;code[0]=0;
  assert(!xz_cloud_config(&stop,status,code)&&stop&&!calls&&!errors&&now==100);stop=false;
+ assert(!xz_cloud_time_ready(&stop,status)&&stop&&clock_starts==1);stop=false;
+ scenario=11;now=0;
+ assert(!xz_update_time_ready(&stop)&&now==1500&&clock_starts==1);
+ assert(!xz_update_time_ready(&stop)&&now==3000&&clock_starts==1);
+ scenario=0;assert(xz_update_time_ready(&stop)&&now==3000);
  scenario=4;calls=binds=errors=0;now=0;code[0]=0;
  assert(!xz_cloud_config(&stop,status,code)&&!binds&&errors==1&&!code[0]);
  // An old profile survives a report outage and throttles retries. One success

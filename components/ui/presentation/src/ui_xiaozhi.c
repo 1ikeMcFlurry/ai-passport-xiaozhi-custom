@@ -6,17 +6,42 @@
 #include <stdio.h>
 #include <string.h>
 #include "xiaozhi_volume_digits.inc"
+#include "../../../../assets/installer/wechat_code.inc"
+
+static const lv_image_dsc_t install_wechat_code = {
+  .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_I1,
+             .w = WECHAT_CODE_SIZE, .h = WECHAT_CODE_SIZE, .stride = WECHAT_CODE_SIZE / 8},
+  .data_size = sizeof wechat_code, .data = wechat_code
+};
+enum { MENU_WIFI, MENU_VOLUME, MENU_INTERRUPT, MENU_AGENT, MENU_BRIGHTNESS, MENU_SLEEP,
+       MENU_INSTALL, MENU_UPDATE, MENU_RETURN };
+typedef struct {
+  unsigned action;
+  const char *label, *icon;
+} setting_item_t;
+static const setting_item_t settings_items[] = {
+  {MENU_WIFI, "重新配网", LV_SYMBOL_WIFI}, {MENU_VOLUME, "调整音量", LV_SYMBOL_VOLUME_MAX},
+  {MENU_INTERRUPT, "打断方式", LV_SYMBOL_PAUSE}, {MENU_AGENT, "智能体设置", LV_SYMBOL_SETTINGS},
+  {MENU_BRIGHTNESS, "屏幕亮度", LV_SYMBOL_EYE_OPEN}, {MENU_SLEEP, "休眠时间", LV_SYMBOL_POWER},
+#if XZ_INSTALLER_ENTRY_ENABLED
+  {MENU_INSTALL, "小程序/App 装玩法", LV_SYMBOL_DOWNLOAD},
+#endif
+  {MENU_UPDATE, "检查更新", LV_SYMBOL_REFRESH},
+  {MENU_RETURN, "返回", LV_SYMBOL_LEFT},
+};
+enum { MENU_COUNT = sizeof settings_items / sizeof settings_items[0], UPDATE_ROW = MENU_COUNT - 2 };
 static struct {
-  lv_obj_t *root, *previous, *portrait, *message, *badge, *radio_meter;
-  lv_obj_t *choice[7], *caption[7], *icon[7], *volume_value, *volume_bar;
+  lv_obj_t *root, *previous, *portrait, *message, *badge, *radio_meter, *update_dots;
+  lv_obj_t *choice[MENU_COUNT], *caption[MENU_COUNT], *icon[MENU_COUNT], *volume_value, *volume_bar;
   lv_timer_t *motion;
   ui_battery_icon_t battery;
   xz_view_t view;
   const companion_portrait_t *art;
   unsigned page, selection, frame, blink_cycle;
-  unsigned edit_volume, menu_first;
+  unsigned edit_volume, menu_first, dot_count;
+  xz_installer_status_t installer_state;
   uint32_t expression_at, blink_started, blink_delay;
-  bool greeting, setting_error, welcome_drawn, official_dark, radio_started;
+  bool greeting, setting_error, welcome_drawn, official_dark, radio_started, installer_from_welcome, waiting_for_update;
   const xz_theme_t *installed;
 } X;
 static void welcome_drawn(lv_event_t *event) { (void)event; X.welcome_drawn = true; }
@@ -34,24 +59,39 @@ void ui_xiaozhi_set_battery(int percent, int level) {
   battery_percent = percent; battery_level = level;
   if (X.root) ui_theme_battery_set(&X.battery, percent, level);
 }
-enum { CHAT, APPEARANCE, MENU, HELP, INTERRUPT_MODE, VOLUME, BRIGHTNESS, SLEEP_TIME };
+enum { CHAT, APPEARANCE, MENU, HELP, INTERRUPT_MODE, VOLUME, BRIGHTNESS, SLEEP_TIME, INSTALL_GUIDE, UPDATE_PAGE };
 static unsigned saved_brightness = 100, saved_sleep_minutes = 5;
 void ui_xiaozhi_set_device_settings(unsigned brightness, unsigned sleep_minutes) {
   saved_brightness = brightness >= 10 && brightness <= 100 ? brightness : 100;
   saved_sleep_minutes = sleep_minutes <= 1440 ? sleep_minutes : 5;
 }
 static void render(void);
-static bool value_page(void) { return X.page == VOLUME || X.page == BRIGHTNESS || X.page == SLEEP_TIME; }
-static unsigned settings_menu(void) {
-  return X.page == VOLUME ? 1 : X.page == BRIGHTNESS ? 4 : X.page == SLEEP_TIME ? 5 : 2;
+static bool has_binding_code(const xz_view_t *view) {
+  return view->phase == XZ_BIND && view->code[0];
 }
-enum { MENU_WIFI, MENU_VOLUME, MENU_INTERRUPT, MENU_AGENT, MENU_BRIGHTNESS, MENU_SLEEP, MENU_RETURN, MENU_COUNT };
+static bool value_page(void) { return X.page == VOLUME || X.page == BRIGHTNESS || X.page == SLEEP_TIME; }
+static const setting_item_t *item_at(unsigned row) {
+  if (X.view.update_available && row > 0 && row <= UPDATE_ROW)
+    row = row == 1 ? UPDATE_ROW : row - 1;
+  return &settings_items[row];
+}
+static unsigned menu_row(unsigned action) {
+  for (unsigned row = 0; row < MENU_COUNT; ++row)
+    if (item_at(row)->action == action) return row;
+  return 0;
+}
+static unsigned settings_menu(void) {
+  return menu_row(X.page == VOLUME ? MENU_VOLUME : X.page == BRIGHTNESS ? MENU_BRIGHTNESS :
+                  X.page == SLEEP_TIME ? MENU_SLEEP : MENU_INTERRUPT);
+}
 static const char *phase_name(xz_phase_t p) {
   switch (p) {
   case XZ_BOOT: case XZ_WELCOME: case XZ_SETUP: case XZ_LISTEN:
     return "";
   case XZ_WIFI:
     return "正在连接 Wi-Fi";
+  case XZ_RECONNECT_WIFI:
+    return "正在重连 Wi-Fi";
   case XZ_CLOUD:
     return "联网成功";
   case XZ_BIND:
@@ -61,7 +101,7 @@ static const char *phase_name(xz_phase_t p) {
   case XZ_WAKING:
     return "正在连接";
   case XZ_STANDBY:
-    return "在线待机";
+    return X.view.reconnecting_wifi ? "等待网络" : "在线待机";
   case XZ_READY:
     return "在你身边";
   case XZ_THINK:
@@ -147,6 +187,20 @@ static void select_item(unsigned next) {
   X.selection = next;
   set_focus(next, true);
 }
+static void menu_update_dot(lv_event_t *event) {
+  if (!X.view.update_available) return;
+  lv_area_t box;
+  lv_obj_get_coords(lv_event_get_target_obj(event), &box);
+  lv_area_t dot = {box.x2 - 12, box.y1 + 4, box.x2 - 4, box.y1 + 12};
+  lv_draw_rect_dsc_t rect;
+  lv_draw_rect_dsc_init(&rect);
+  rect.radius = LV_RADIUS_CIRCLE;
+  rect.bg_color = lv_color_hex(0xFF936D);
+  rect.border_color = lv_color_hex(0x59352E);
+  rect.bg_opa = rect.border_opa = LV_OPA_COVER;
+  rect.border_width = 1;
+  lv_draw_rect(lv_event_get_layer(event), &rect, &dot);
+}
 static void control(const char *s, unsigned i, unsigned count, int y) {
   int width = (216 - (count - 1) * 6) / (int)count;
   lv_obj_t *box = panel(X.root, 12 + i * (width + 6), y, width, 32,
@@ -155,6 +209,8 @@ static void control(const char *s, unsigned i, unsigned count, int y) {
                               X.selection == i ? XZ_UI_ON_ACCENT : XZ_UI_INK);
   center(l);
   X.choice[i] = box; X.caption[i] = l;
+  if (X.page == CHAT && count > 1 && i == count - 1)
+    lv_obj_add_event_cb(box, menu_update_dot, LV_EVENT_DRAW_POST, NULL);
   if (count == 1 && !strcmp(s, "配置网络"))
     X.icon[i] = ui_theme_text(box, LV_SYMBOL_WIFI, 35, 9, 22, &lv_font_montserrat_14,
                              X.selection == i ? XZ_UI_ON_ACCENT : XZ_UI_ACCENT);
@@ -176,6 +232,11 @@ static void radio_draw(lv_event_t *event) {
   }
 }
 static void motion(lv_timer_t *timer) {
+  if (X.update_dots) {
+    X.dot_count = X.dot_count % 3 + 1;
+    lv_label_set_text_static(X.update_dots, "..." + (3 - X.dot_count));
+    return;
+  }
   if (X.root && X.radio_meter) {
     if (X.view.output_active) lv_obj_invalidate(X.radio_meter);
     if (timer) {
@@ -259,7 +320,7 @@ static void render(void) {
   if (X.motion) lv_timer_pause(X.motion);
   X.welcome_drawn = false;
   lv_obj_clean(X.root);
-  X.portrait = X.message = X.badge = X.volume_value = X.volume_bar = X.radio_meter = NULL;
+  X.portrait = X.message = X.badge = X.volume_value = X.volume_bar = X.radio_meter = X.update_dots = NULL;
   memset(X.choice, 0, sizeof X.choice); memset(X.caption, 0, sizeof X.caption);
   memset(X.icon, 0, sizeof X.icon);
   if (X.page == CHAT && X.view.phase == XZ_SETUP) {
@@ -269,12 +330,68 @@ static void render(void) {
   } else if (X.page == CHAT) {
     text("FoloToy", 16, 16, 72, &lv_font_montserrat_14, XZ_UI_ACCENT);
     text("小智", 93, 12, 70, &ui_font_title, XZ_UI_INK);
-  } else text(X.page == APPEARANCE ? "换个形象" : X.page == MENU ? "小智设置" :
+  } else if (X.page == MENU) {
+    char title[48] = "小智设置";
+    if (X.view.firmware_version)
+      snprintf(title, sizeof title, "小智设置  %s", X.view.firmware_version);
+    text(title, 16, 14, 180, &ui_font_title, XZ_UI_INK);
+  } else text(X.page == APPEARANCE ? "换个形象" :
        X.page == INTERRUPT_MODE ? "打断方式" : X.page == VOLUME ? "调整音量" :
-       X.page == BRIGHTNESS ? "屏幕亮度" : X.page == SLEEP_TIME ? "休眠时间" :
-       "智能体设置", 16, 14, 180, &ui_font_title, XZ_UI_INK);
+       X.page == BRIGHTNESS ? "屏幕亮度" : X.page == SLEEP_TIME ? "休眠时间" : X.page == UPDATE_PAGE ? "检查更新" :
+       XZ_INSTALLER_ENTRY_ENABLED && X.page == INSTALL_GUIDE ? "手机安装玩法" : "智能体设置", 16, 14, 180, &ui_font_title, XZ_UI_INK);
   ui_theme_battery_create(&X.battery, X.root);
   ui_theme_battery_set(&X.battery, battery_percent, battery_level);
+  if (X.page == UPDATE_PAGE) {
+    bool result = X.view.phase == XZ_UPDATE_RESULT || X.view.phase == XZ_ERROR;
+    bool installing = X.view.phase == XZ_INSTALLING_UPDATE;
+    const char *msg = (result || installing || X.view.phase == XZ_UPDATING || X.view.phase == XZ_WIFI) ? X.view.detail : "正在检查更新";
+    center(text(msg, 12, 108, 216, &ui_font_title, XZ_UI_INK));
+    if (!result) {
+      X.dot_count = 1;
+      X.update_dots = text(".", 104, 165, 48, &lv_font_montserrat_28, XZ_UI_ACCENT);
+      lv_obj_set_style_text_letter_space(X.update_dots, 4, 0);
+      lv_timer_set_period(X.motion, 360);
+      lv_timer_reset(X.motion);
+      lv_timer_resume(X.motion);
+      if (!installing) center(text("发现新版会自动安装", 12, 207, 216, &ui_font_body, XZ_UI_MUTED));
+    }
+    if (result) {
+      control("重试", 0, 2, 251);
+      control("返回", 1, 2, 251);
+      footer("上下选择 · 确定执行");
+    } else if (!installing) {
+      control("返回", 0, 1, 251);
+      footer("确定返回");
+    }
+    return;
+  }
+  if (XZ_INSTALLER_ENTRY_ENABLED && X.page == INSTALL_GUIDE) {
+    if (X.installer_state == XZ_INSTALLER_READY) {
+      lv_obj_t *code = lv_image_create(X.root);
+      lv_image_set_src(code, &install_wechat_code);
+      lv_obj_set_pos(code, (240 - WECHAT_CODE_SIZE) / 2, 47);
+      center(text("微信扫码打开小程序", 12, 202, 216, &ui_font_body, XZ_UI_INK));
+      center(text("App 安装软件 → 扫一扫安装", 8, 226, 224, &ui_font_caption, XZ_UI_ACCENT));
+      center(text("按 App 提示扫这张卡的设备码", 12, 245, 216, &ui_font_caption, XZ_UI_MUTED));
+      lv_obj_t *enter = panel(X.root, 12, 266, 216, 27, true);
+      center(ui_theme_text(enter, "按住上键至安装界面出现", 2, 2, 210, &ui_font_body, XZ_UI_ON_ACCENT));
+    } else if (X.installer_state == XZ_INSTALLER_LEGACY) {
+      text("这张卡使用旧分区", 16, 91, 208, &ui_font_title, XZ_UI_INK);
+      text("用电脑通过 USB 写入\n小智「含安装器」首刷包。", 16, 130, 208, &ui_font_body, XZ_UI_INK);
+      text("首刷会清除卡上的原有配置。", 16, 210, 208, &ui_font_caption, XZ_UI_MUTED);
+    } else if (X.installer_state == XZ_INSTALLER_EMPTY || X.installer_state == XZ_INSTALLER_INVALID) {
+      text(X.installer_state == XZ_INSTALLER_EMPTY ? "安装器分区是空的" : "安装器镜像无效",
+           16, 91, 208, &ui_font_title, XZ_UI_INK);
+      text("已是手机安装分区。用电脑\n运行七段包内的 USB 检查，\n按结果补写安装器。", 16, 130, 208, &ui_font_body, XZ_UI_INK);
+    } else if (X.installer_state == XZ_INSTALLER_RETRY) {
+      text("安装器检查未完成", 16, 91, 208, &ui_font_title, XZ_UI_INK);
+      text("按确定重试。也可在关机后\n按住上键开机，看到安装\n界面再松手。", 16, 130, 208, &ui_font_body, XZ_UI_INK);
+    } else {
+      text("正在检查卡上的安装器…", 16, 112, 208, &ui_font_body, XZ_UI_INK);
+    }
+    footer("下键 · 返回");
+    return;
+  }
   if (X.page == CHAT && X.view.phase == XZ_RADIO) {
     X.radio_started = X.view.output_active;
     X.badge = text(X.radio_started ? "正在播放" : "正在连接电台", 14,54,212,&ui_font_body,XZ_UI_ACCENT);
@@ -294,21 +411,35 @@ static void render(void) {
     return;
   }
   if (X.page == MENU) {
-    static const char *const items[MENU_COUNT] = {
-        "重新配网", "调整音量", "打断方式", "智能体设置", "屏幕亮度", "休眠时间", "返回"};
-    static const char *const icons[MENU_COUNT] = {
-        LV_SYMBOL_WIFI, LV_SYMBOL_VOLUME_MAX, LV_SYMBOL_PAUSE, LV_SYMBOL_SETTINGS, LV_SYMBOL_EYE_OPEN, LV_SYMBOL_POWER, LV_SYMBOL_LEFT};
     if (X.selection < X.menu_first) X.menu_first = X.selection;
     if (X.selection >= X.menu_first + 5) X.menu_first = X.selection - 4;
     if (X.menu_first > MENU_COUNT - 5) X.menu_first = MENU_COUNT - 5;
     for (unsigned i = X.menu_first; i < X.menu_first + 5; i++) {
+      const setting_item_t *item = item_at(i);
+      bool marked = X.view.update_available && item->action == MENU_UPDATE;
       lv_obj_t *row =
           panel(X.root, 14, 54 + 45 * (i - X.menu_first), 212, 38, X.selection == i);
       X.choice[i] = row;
-      X.icon[i] = ui_theme_text(row, icons[i], 12, 11, 22, &lv_font_montserrat_14,
+      X.icon[i] = ui_theme_text(row, item->icon, 12, 11, 22, &lv_font_montserrat_14,
                     X.selection == i ? XZ_UI_ON_ACCENT : XZ_UI_ACCENT);
-      X.caption[i] = ui_theme_text(row, items[i], 42, 8, 158, &ui_font_title,
+      X.caption[i] = ui_theme_text(row, item->label, 42, 8, marked ? 99 : 158,
+                    item->action == MENU_INSTALL ? &ui_font_body : &ui_font_title,
                     X.selection == i ? XZ_UI_ON_ACCENT : XZ_UI_INK);
+      if (marked) {
+        lv_obj_t *tag = lv_label_create(row);
+        lv_label_set_text_static(tag, "新版本");
+        lv_obj_set_pos(tag, 146, 7);
+        lv_obj_set_size(tag, 57, 23);
+        lv_obj_set_style_radius(tag, 8, 0);
+        lv_obj_set_style_border_width(tag, 1, 0);
+        lv_obj_set_style_border_color(tag, lv_color_hex(0x7C523D), 0);
+        lv_obj_set_style_bg_color(tag, lv_color_hex(0x392C27), 0);
+        lv_obj_set_style_bg_opa(tag, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_font(tag, &ui_font_body, 0);
+        lv_obj_set_style_text_color(tag, lv_color_hex(0xFFBB91), 0);
+        lv_obj_set_style_pad_top(tag, (23 - lv_font_get_line_height(&ui_font_body)) / 2 - 1, 0);
+        center(tag);
+      }
     }
     char hint[64]; snprintf(hint, sizeof hint, "%u-%u/%u   上下选择", X.menu_first + 1, X.menu_first + 5, MENU_COUNT);
     footer(hint);
@@ -358,8 +489,16 @@ static void render(void) {
     return;
   }
   if (X.page == HELP) {
-    panel(X.root, 14, 104, 212, 86, false);
-    center(text("前往xiaozhi.me，\n进入控制台设置", 16, 124, 208, &ui_font_title, XZ_UI_INK));
+    center(text("xiaozhi.me", 16, 67, 208, &lv_font_montserrat_24, XZ_UI_ACCENT));
+    center(text("登录小智控制台", 16, 108, 208, &ui_font_title, XZ_UI_INK));
+    panel(X.root, 14, 148, 212, 97, false);
+    if (has_binding_code(&X.view)) {
+      center(text("添加设备时输入", 22, 161, 196, &ui_font_body, XZ_UI_INK));
+      center(text(X.view.code, 22, 193, 196, &lv_font_montserrat_28, XZ_UI_ACCENT));
+    } else {
+      center(text("首次绑定请先联网\n六位码会显示在对话页", 18, 158, 204, &ui_font_body, XZ_UI_INK));
+      center(text("能正常对话就已绑定", 20, 212, 200, &ui_font_body, XZ_UI_MUTED));
+    }
     control("返回", 0, 1, 274);
     return;
   }
@@ -367,14 +506,16 @@ static void render(void) {
     show_portrait(49);
     if (X.view.phase == XZ_WELCOME) {
       center(text("hi，我是FoloToy的小智", 14, 205, 212, &ui_font_title, XZ_UI_INK));
-      center(text("请按右侧最下方的按钮", 14, 237, 212, &ui_font_body, XZ_UI_MUTED));
+      center(text("短按右下键配置网络", 14, 234, 212, &ui_font_body, XZ_UI_MUTED));
+      if (XZ_INSTALLER_ENTRY_ENABLED)
+        center(text("长按右下键可用手机装玩法", 14, 252, 212, &ui_font_caption, XZ_UI_MUTED));
       control("配置网络", 0, 1, 274);
       lv_obj_add_event_cb(X.choice[0], welcome_drawn, LV_EVENT_DRAW_POST, NULL);
     }
     return;
   }
   if (X.page == CHAT && (X.view.phase == XZ_SETUP || X.view.phase == XZ_BIND ||
-                         X.view.phase == XZ_WIFI || X.view.phase == XZ_CLOUD ||
+                         X.view.phase == XZ_WIFI || X.view.phase == XZ_RECONNECT_WIFI || X.view.phase == XZ_CLOUD ||
                          X.view.phase == XZ_ERROR || X.view.phase == XZ_OFF)) {
     if (X.view.phase == XZ_SETUP) {
       panel(X.root, 12, 50, 216, 88, false);
@@ -414,7 +555,11 @@ static void render(void) {
         text("Wi-Fi 已保存", 16, 244, 208, &ui_font_title, XZ_UI_ACCENT);
     }
     const char *action = "请稍候";
-    if (X.view.restart_required)
+    if (X.view.phase == XZ_SETUP)
+      action = "返回";
+    else if (X.view.phase == XZ_RECONNECT_WIFI)
+      action = "重新配网";
+    else if (X.view.restart_required)
       action = "重启";
     else if (X.view.phase == XZ_BIND ||
              (X.view.phase == XZ_ERROR && X.view.stage == XZ_STAGE_BIND && X.view.code[0]))
@@ -470,10 +615,21 @@ void ui_xiaozhi_open(const xz_view_t *v, const companion_portrait_t *art) {
 void ui_xiaozhi_update(const xz_view_t *v, const companion_portrait_t *art) {
   if (!X.root)
     return;
+  if (X.page == UPDATE_PAGE && X.waiting_for_update) {
+    // The previous result can still be published while voice or the old check unwinds.
+    bool new_result = (v->phase == XZ_UPDATE_RESULT || v->phase == XZ_ERROR) &&
+                      v->revision != X.view.revision;
+    if (!new_result && v->phase != XZ_UPDATING && v->phase != XZ_WIFI &&
+        v->phase != XZ_INSTALLING_UPDATE) return;
+    X.waiting_for_update = false;
+  }
   bool show_fault = v->restart_required && v->phase == XZ_ERROR && X.page != CHAT;
   if (show_fault) { X.page = CHAT; X.selection = 0; }
   bool phase_changed = v->phase != X.view.phase;
+  bool notice_changed = v->update_available != X.view.update_available;
+  unsigned selected_action = X.page == MENU ? item_at(X.selection)->action : MENU_WIFI;
   bool audio_changed = v->output_active != X.view.output_active;
+  bool link_changed = v->reconnecting_wifi != X.view.reconnecting_wifi;
   bool official=v->avatar==XZ_OFFICIAL_AVATAR;
   bool rebuild_official=(official!=(X.view.avatar==XZ_OFFICIAL_AVATAR)) ||
       (official && (X.official_dark!=xz_theme_dark() || X.installed!=xz_theme_installed()));
@@ -483,6 +639,9 @@ void ui_xiaozhi_update(const xz_view_t *v, const companion_portrait_t *art) {
   bool radio_changed = (v->phase==XZ_RADIO)!=(X.view.phase==XZ_RADIO);
   bool controls_changed = chat_control_count(v->phase) != chat_control_count(X.view.phase);
   bool detail_changed = strcmp(X.view.detail, v->detail) != 0;
+  bool help_changed = X.page == HELP &&
+      (has_binding_code(v) != has_binding_code(&X.view) ||
+       (has_binding_code(v) && strcmp(v->code, X.view.code)));
   bool changed = show_fault || phase_changed || v->revision != X.view.revision || art_changed;
   if (phase_changed || art_changed) {
     X.greeting = X.view.phase == XZ_SPEAK && v->phase == XZ_READY;
@@ -491,6 +650,17 @@ void ui_xiaozhi_update(const xz_view_t *v, const companion_portrait_t *art) {
   }
   X.view = *v;
   X.art = art;
+  if (notice_changed && X.page == MENU) {
+    X.selection = menu_row(selected_action);
+    render();
+    return;
+  }
+  if (notice_changed && X.page == CHAT) {
+    lv_obj_t *button = X.choice[chat_control_count(v->phase) - 1];
+    if (button) lv_obj_invalidate(button);
+  }
+  if (X.page == UPDATE_PAGE) { if (phase_changed || detail_changed) render(); return; }
+  if (help_changed) { render(); return; }
   if (X.page==CHAT && radio_changed) { X.selection=0; render(); return; }
   if (X.page==CHAT && v->phase==XZ_RADIO && X.radio_meter) {
     if (detail_changed) {
@@ -518,7 +688,7 @@ void ui_xiaozhi_update(const xz_view_t *v, const companion_portrait_t *art) {
   if (!show_fault && X.badge && ((X.portrait != NULL) == (official || (art && art->frames))) &&
       (X.page == APPEARANCE || chat_control_count(v->phase) == 3)) {
     if (X.page == CHAT) {
-      if (phase_changed) {
+      if (phase_changed || link_changed) {
         lv_label_set_text(X.badge, phase_name(v->phase));
         lv_label_set_text(X.caption[0], primary_action(v->phase));
       }
@@ -546,9 +716,61 @@ void ui_xiaozhi_setting_result(bool saved) {
     render();
   }
 }
+void ui_xiaozhi_set_installer_status(xz_installer_status_t state) {
+  if (XZ_INSTALLER_ENTRY_ENABLED && X.root && X.page == INSTALL_GUIDE && X.installer_state != state) {
+    X.installer_state = state;
+    render();
+  }
+}
+static ui_xz_action_t begin_update_check(void) {
+  X.page = UPDATE_PAGE;
+  X.selection = 0;
+  X.waiting_for_update = true;
+  X.view.phase = XZ_BOOT; // Show progress until the worker publishes this check's status.
+  render();
+  return UI_XZ_UPDATE;
+}
 ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
   if (!X.root)
     return UI_XZ_NONE;
+  if (key == UI_PLAY_UP_HOLD)
+    return XZ_INSTALLER_ENTRY_ENABLED && X.page == INSTALL_GUIDE && X.installer_state == XZ_INSTALLER_READY ? UI_XZ_ENTER_INSTALLER : UI_XZ_NONE;
+  if (X.page == UPDATE_PAGE) {
+    if (X.view.phase == XZ_INSTALLING_UPDATE) return UI_XZ_NONE;
+    bool result = X.view.phase == XZ_UPDATE_RESULT || X.view.phase == XZ_ERROR;
+    if (result && (key == UI_PLAY_UP || key == UI_PLAY_DOWN)) {
+      select_item(1 - X.selection);
+      return UI_XZ_NONE;
+    }
+    if (key == UI_PLAY_BACK || (key == UI_PLAY_OK && (!result || X.selection == 1))) {
+      X.page = MENU;
+      X.selection = menu_row(MENU_UPDATE);
+      render();
+      return UI_XZ_UPDATE_BACK;
+    }
+    if (key == UI_PLAY_OK && result) return begin_update_check();
+    return UI_XZ_NONE;
+  }
+  if (XZ_INSTALLER_ENTRY_ENABLED && X.page == INSTALL_GUIDE) {
+    if (key == UI_PLAY_OK && X.installer_state != XZ_INSTALLER_READY && X.installer_state != XZ_INSTALLER_CHECKING) {
+      X.installer_state = XZ_INSTALLER_CHECKING;
+      render();
+      return UI_XZ_CHECK_INSTALLER;
+    }
+    if (key == UI_PLAY_DOWN || key == UI_PLAY_BACK) {
+      X.page = X.installer_from_welcome ? CHAT : MENU;
+      X.selection = X.installer_from_welcome ? 0 : menu_row(MENU_INSTALL);
+      render();
+    }
+    return UI_XZ_NONE;
+  }
+  if (XZ_INSTALLER_ENTRY_ENABLED && X.page == CHAT && X.view.phase == XZ_WELCOME && key == UI_PLAY_BACK) {
+    X.page = INSTALL_GUIDE;
+    X.installer_from_welcome = true;
+    X.installer_state = XZ_INSTALLER_CHECKING;
+    render();
+    return UI_XZ_CHECK_INSTALLER;
+  }
   if (X.page == CHAT && (X.view.phase == XZ_BOOT || X.view.phase == XZ_WELCOME))
     return X.view.phase == XZ_WELCOME && key == UI_PLAY_OK ? UI_XZ_BEGIN_SETUP : UI_XZ_NONE;
   if (key == UI_PLAY_BACK) {
@@ -558,8 +780,8 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
     unsigned menu = settings_menu();
     X.page = value_page() || previous == INTERRUPT_MODE || previous == HELP ||
              previous == CHAT ? MENU : CHAT;
-    X.selection = previous == VOLUME || previous == BRIGHTNESS || previous == SLEEP_TIME ? menu : previous == INTERRUPT_MODE ? MENU_INTERRUPT :
-                  previous == HELP ? MENU_AGENT : previous == APPEARANCE ? 1 : 0;
+    X.selection = previous == VOLUME || previous == BRIGHTNESS || previous == SLEEP_TIME || previous == INTERRUPT_MODE ? menu :
+                  previous == HELP ? menu_row(MENU_AGENT) : previous == APPEARANCE ? 1 : 0;
     X.setting_error = false;
     render();
     return cancel_brightness ? UI_XZ_BRIGHTNESS_CANCEL : UI_XZ_NONE;
@@ -607,7 +829,7 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
         *avatar = selected;
         return UI_XZ_INTERRUPT_MODE;
       }
-      X.page = MENU; X.selection = MENU_INTERRUPT;
+      X.page = MENU; X.selection = menu_row(MENU_INTERRUPT);
     }
     render(); return UI_XZ_NONE;
   }
@@ -626,7 +848,7 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
   if (X.page == HELP) {
     if (key == UI_PLAY_OK) {
       X.page = MENU;
-      X.selection = MENU_AGENT;
+      X.selection = menu_row(MENU_AGENT);
       render();
     }
     return UI_XZ_NONE;
@@ -643,9 +865,17 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
   }
   else if (key == UI_PLAY_OK) {
     if (X.page == MENU) {
-      unsigned s = X.selection;
+      unsigned s = item_at(X.selection)->action;
       X.selection = 0;
       X.setting_error = false;
+      if (s == MENU_UPDATE) return begin_update_check();
+      if (XZ_INSTALLER_ENTRY_ENABLED && s == MENU_INSTALL) {
+        X.page = INSTALL_GUIDE;
+        X.installer_from_welcome = false;
+        X.installer_state = XZ_INSTALLER_CHECKING;
+        render();
+        return UI_XZ_CHECK_INSTALLER;
+      }
       X.page = s == MENU_VOLUME ? VOLUME : s == MENU_BRIGHTNESS ? BRIGHTNESS :
                s == MENU_SLEEP ? SLEEP_TIME : s == MENU_INTERRUPT ? INTERRUPT_MODE :
                s == MENU_AGENT ? HELP : CHAT;
@@ -661,7 +891,11 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
       X.selection = 0;
     } else if (X.selection == 1) {
       X.page = APPEARANCE;
-    } else if (X.view.phase == XZ_BIND)
+    } else if (X.view.phase == XZ_RECONNECT_WIFI)
+      return UI_XZ_WIFI;
+    else if (X.view.phase == XZ_SETUP)
+      return UI_XZ_CANCEL_SETUP;
+    else if (X.view.phase == XZ_BIND)
       return UI_XZ_RETRY;
     else if (X.view.phase == XZ_ERROR || X.view.phase == XZ_OFF)
       return X.view.restart_required ? UI_XZ_RESTART_DEVICE : UI_XZ_RETRY;

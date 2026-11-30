@@ -75,15 +75,23 @@ typedef struct { uint8_t *buffer; unsigned len; } esp_audio_dec_in_raw_t;
 typedef struct { uint8_t *buffer; unsigned len,decoded_size; } esp_audio_dec_out_frame_t;
 typedef struct { int unused; } esp_audio_dec_info_t;
 static unsigned probe_scenario,enc_frames,dec_frames,enc_closes,dec_closes,probe_allocations,live_buffers;
+static unsigned output_loans;
+static int16_t arena_output[1440];
 static int dec_rate;
 static void status(int phase,const char *reason){assert(reason&&reason[0]);working.phase=phase;}
 static void *probe_malloc(size_t n){
  ++probe_allocations;
+ assert(n==(probe_allocations==1 ? 1920 : 1275));
  if((probe_scenario==1 && probe_allocations==1)||(probe_scenario==2 && probe_allocations==2))return NULL;
  void *p=malloc(n);assert(p);live_buffers++;return p;
 }
-static void *probe_calloc(size_t n,size_t size){void *p=probe_malloc(n*size);if(p)memset(p,0,n*size);return p;}
 static void probe_free(void *p){if(p){assert(live_buffers);live_buffers--;free(p);}}
+static void *media_lib_module_malloc(const char *module, size_t bytes){
+ assert(!strcmp(module,"AUD_Codec")&&bytes==sizeof arena_output&&enc_closes==1&&live_buffers==1&&!output_loans);
+ if(probe_scenario==11)return NULL;
+ output_loans++;return arena_output;
+}
+static void media_lib_free(void *p){if(p){assert(p==arena_output&&output_loans==1);output_loans--;}}
 static int esp_opus_enc_process(void *codec,esp_audio_enc_in_frame_t *in,esp_audio_enc_out_frame_t *out){
  assert(codec==(void *)1&&in->len==1920&&out->len==1275);
  unsigned nonzero=0;for(unsigned i=0;i<in->len;i++)nonzero+=in->buffer[i]!=0;
@@ -92,23 +100,23 @@ static int esp_opus_enc_process(void *codec,esp_audio_enc_in_frame_t *in,esp_aud
  memcpy(out->buffer,"TEST",4);out->encoded_bytes=4;return 0;
 }
 static int esp_opus_dec_decode(void *codec,esp_audio_dec_in_raw_t *raw,esp_audio_dec_out_frame_t *frame,esp_audio_dec_info_t *info){
- assert(codec==(void *)1&&raw->len==4&&!memcmp(raw->buffer,"TEST",4)&&frame->len==2880);(void)info;dec_frames++;
+ assert(codec==(void *)1&&raw->len==4&&!memcmp(raw->buffer,"TEST",4)&&frame->len==2880);
+ assert(frame->buffer==(uint8_t*)arena_output&&output_loans==1);(void)info;dec_frames++;
  if((probe_scenario==6&&dec_rate==16000)||(probe_scenario==8&&dec_rate==24000))return -1;
  frame->decoded_size=dec_rate*60/1000*2-(probe_scenario==9?2:0);return 0;
 }
 static void esp_opus_enc_close(void *p){assert(p==(void *)1);enc_closes++;}
 static void esp_opus_dec_close(void *p){assert(p==(void *)1);dec_closes++;}
 #define malloc probe_malloc
-#define calloc probe_calloc
 #define free probe_free
 '''
 PROBE_CASES = r'''
 int main(void){
- for(probe_scenario=0;probe_scenario<11;probe_scenario++){
+ for(probe_scenario=0;probe_scenario<12;probe_scenario++){
   requested_error=probe_scenario==3?-2:0;working.phase=0;
   enc_frames=dec_frames=enc_closes=dec_closes=probe_allocations=live_buffers=0;
   assert(codec_probe()==(probe_scenario==0));
-  assert(!live_buffers);
+  assert(!live_buffers&&!output_loans);
   if(probe_scenario==0)assert(enc_frames==1&&dec_frames==2&&enc_closes==1&&dec_closes==2);
   else assert(working.phase==XZ_ERROR);
   if(probe_scenario>=4)assert(enc_closes==1);

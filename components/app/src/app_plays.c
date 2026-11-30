@@ -41,6 +41,8 @@ static unsigned connect_open_generation;
 // temporarily disables transport without turning the use-selection page on.
 static bool clicker_enabled, clicker_sleep_paused;
 static bool xz_confirm_armed;
+static xz_installer_status_t installer_status = XZ_INSTALLER_CHECKING;
+static bool xz_update_next;
 static bool xz_restart, xz_setup, xz_leaving, xz_exit_fault_shown;
 // Only the plays worker writes this bit. The old Wi-Fi profile stays intact
 // if a card in manual setup sleeps before the user submits a new network.
@@ -181,6 +183,7 @@ static bool launch(int play) {
     atomic_fetch_add(&input_generation, 1);
     if (play == UI_PLAY_XIAOZHI) {
         xz_confirm_armed = false;
+        xz_update_next = false;
         xz_restart = true; xz_setup = resume_setup_after_sleep; xz_leaving = xz_exit_fault_shown = false;
         resume_setup_after_sleep = false;
         xz_view_t initial;
@@ -279,6 +282,8 @@ static void button(const play_event_t *event) {
         ui_play_key_t key;
         if (index < 2 && kind == HAL_BTN_PRESS) {
             key = index == 0 ? UI_PLAY_UP : UI_PLAY_DOWN;
+        } else if (XZ_INSTALLER_ENTRY_ENABLED && index == 0 && kind == HAL_BTN_LONG) {
+            key = UI_PLAY_UP_HOLD;
         } else if (index == 2 && kind == HAL_BTN_PRESS) {
             xz_confirm_armed = true;
             return;
@@ -290,16 +295,29 @@ static void button(const play_event_t *event) {
         unsigned avatar = 0;
         ui_device_preferences();
         ui_xz_action_t action = ui_xiaozhi_key(key, &avatar);
-        if (action == UI_XZ_EXIT) { xiaozhi_stop(); xz_restart = false; xz_leaving = true; resume_setup_after_sleep = false; }
+        if (action == UI_XZ_EXIT) { xz_update_next = false; xiaozhi_stop(); xz_restart = false; xz_leaving = true; resume_setup_after_sleep = false; }
         if (action == UI_XZ_AVATAR) {
             xiaozhi_avatar(avatar);
             xz_view_t view; xiaozhi_snapshot(&view);
             ui_xiaozhi_update(&view, companion_avatar(view.avatar));
         }
         platform_lvgl_unlock();
-        if (action == UI_XZ_RESTART_DEVICE) {
+        if (XZ_INSTALLER_ENTRY_ENABLED && action == UI_XZ_CHECK_INSTALLER) {
+            installer_status = C.restart_device && C.installer_status
+                ? C.installer_status(C.user) : XZ_INSTALLER_RETRY;
+        } else if (action == UI_XZ_RESTART_DEVICE ||
+                   (XZ_INSTALLER_ENTRY_ENABLED && action == UI_XZ_ENTER_INSTALLER &&
+                    key == UI_PLAY_UP_HOLD && installer_status == XZ_INSTALLER_READY)) {
+            // Recovery 592 samples the physical UP line across reset; its
+            // protected bootloader is retained when a play is installed.
             xiaozhi_stop();
             if (C.restart_device) C.restart_device(C.user);
+        }
+        else if (action == UI_XZ_UPDATE || action == UI_XZ_UPDATE_BACK) {
+            bool check = action == UI_XZ_UPDATE;
+            xz_restart = !xiaozhi_switch_update(check);
+            xz_update_next = xz_restart && check;
+            xz_setup = false;
         }
         else if (action == UI_XZ_TALK) xiaozhi_talk();
         else if (action == UI_XZ_RADIO_PREV || action == UI_XZ_RADIO_NEXT) xiaozhi_radio_step(action == UI_XZ_RADIO_PREV ? -1 : 1);
@@ -334,8 +352,12 @@ static void button(const play_event_t *event) {
                 platform_lvgl_unlock();
             }
         }
-        else if (action == UI_XZ_RETRY || action == UI_XZ_WIFI) {
-            xiaozhi_stop(); xz_restart = true; xz_setup = action == UI_XZ_WIFI;
+        else if (action == UI_XZ_WIFI || action == UI_XZ_CANCEL_SETUP) {
+            xz_update_next = false;
+            xz_setup = action == UI_XZ_WIFI;
+            xz_restart = !(xz_setup ? xiaozhi_switch_setup() : xiaozhi_switch_update(false));
+        } else if (action == UI_XZ_RETRY) {
+            xz_update_next = false; xiaozhi_stop(); xz_restart = true; xz_setup = false;
         }
         return;
     }
@@ -362,6 +384,7 @@ static void button(const play_event_t *event) {
     platform_lvgl_unlock();
 }
 static void ui_device_preferences(void) {
+    if (XZ_INSTALLER_ENTRY_ENABLED) ui_xiaozhi_set_installer_status(installer_status);
     ui_xiaozhi_set_device_settings(C.get_brightness ? C.get_brightness(C.user) : 100,
                                   C.get_sleep_minutes ? C.get_sleep_minutes(C.user) : 5);
 }
@@ -400,13 +423,17 @@ static void pause_voice_for_sleep(void) {
             xz_view_t current;
             xiaozhi_snapshot(&current);
             if (current.phase == XZ_SETUP) resume_setup_after_sleep = true;
-            if (current.phase == XZ_WELCOME || current.phase == XZ_STANDBY) {
+            if (current.phase == XZ_UPDATE_RESULT || current.phase == XZ_UPDATING) {
+                xz_update_next = true; xz_restart = true; xz_setup = false;
+            } else if (current.phase == XZ_WELCOME || current.phase == XZ_STANDBY || current.phase == XZ_RECONNECT_WIFI) {
+                xz_update_next = false;
                 xz_restart = true; xz_setup = false;
             }
         }
         // If a key cancels the sleep handshake, reopen the same setup page.
-        if (resume_setup_after_sleep) { xz_restart = true; xz_setup = true; }
+        if (resume_setup_after_sleep) { xz_update_next = false; xz_restart = true; xz_setup = true; }
     } else {
+        xz_update_next = false;
         xz_restart = false;
     }
     xiaozhi_stop();
@@ -467,7 +494,8 @@ static void worker(void *arg) {
             pause_voice_for_sleep();
         } else if (xz_restart && xiaozhi_stopped()) {
             xz_restart = false; resume_setup_after_sleep = false;
-            (void)xiaozhi_start(xz_setup);
+            if (xz_update_next) { xz_update_next = false; (void)xiaozhi_start_update(); }
+            else (void)xiaozhi_start(xz_setup);
         }
         if (atomic_exchange(&abort_microphone, false)) {
             cancel_microphone();
@@ -599,7 +627,7 @@ bool app_plays_open_xiaozhi(int best) {
 bool app_plays_voice_busy(void) {
     if (atomic_load(&active) != UI_PLAY_XIAOZHI) return false;
     xz_view_t view; xiaozhi_snapshot(&view);
-    return view.phase == XZ_RADIO || view.phase == XZ_FAREWELL || view.phase == XZ_WAKING || view.phase == XZ_LISTEN || view.phase == XZ_THINK || view.phase == XZ_SPEAK ||
+    return view.phase == XZ_UPDATING || view.phase == XZ_INSTALLING_UPDATE || view.phase == XZ_RADIO || view.phase == XZ_FAREWELL || view.phase == XZ_WAKING || view.phase == XZ_LISTEN || view.phase == XZ_THINK || view.phase == XZ_SPEAK ||
         view.phase == XZ_BOOT || (view.phase == XZ_WELCOME && view.output_active) ||
         view.phase == XZ_BIND || view.phase == XZ_WIFI || view.phase == XZ_CLOUD;
 }

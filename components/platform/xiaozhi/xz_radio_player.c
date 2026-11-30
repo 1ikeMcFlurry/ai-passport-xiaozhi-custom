@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "xz_radio_player.h"
+#include "xz_playback_level.h"
 static size_t frame_bytes(const uint8_t *p) {
   static const uint16_t v1[] = {0,   32,  40,  48,  56,  64,  80,  96,
                                 112, 128, 160, 192, 224, 256, 320, 0};
@@ -32,6 +33,7 @@ typedef struct {
   int16_t pcm[2304];
   int16_t output[HAL_AUDIO_DUPLEX_FRAMES];
   unsigned output_used, fade;
+  xz_playback_level_t level;
   unsigned rate, bad, skipped, frames;
   uint32_t decode_peak, write_peak;
   uint64_t decode_us, write_us;
@@ -52,7 +54,11 @@ static uint8_t *ring_at(player_t *p, unsigned position) {
 static bool write_pcm(player_t *p, size_t samples) {
   for (size_t i = 0; i < samples; ++i) {
     int value = p->pcm[i];
-    if (p->fade) { value = value * (120 - p->fade) / 120; --p->fade; }
+    if (p->fade) {
+      int elapsed = HAL_AUDIO_DUPLEX_FRAMES - (int)p->fade;
+      value = value * elapsed / HAL_AUDIO_DUPLEX_FRAMES;
+      --p->fade;
+    }
     p->output[p->output_used++] = (int16_t)value;
     if (p->output_used == HAL_AUDIO_DUPLEX_FRAMES) {
       if (xz_online_cancelled()) return false;
@@ -102,8 +108,9 @@ static bool decode(player_t *p, size_t length) {
         hal_audio_set_out_mute(audio, false))
       return false;
     p->rate = info.sample_rate;
+    p->level.extra_q8 = 0;
     p->output_used = 0;
-    p->fade = 120;
+    p->fade = HAL_AUDIO_DUPLEX_FRAMES;
   }
   size_t samples = out.decoded_size / (2 * info.channel);
   if (info.channel == 2)
@@ -111,6 +118,8 @@ static bool decode(player_t *p, size_t length) {
       p->pcm[i] = (int16_t)(((int)p->pcm[2 * i] + p->pcm[2 * i + 1]) / 2);
   if (xz_online_cancelled())
     return false;
+  unsigned volume = p->config->get_volume ? p->config->get_volume(p->config->user) : 0;
+  xz_playback_level_apply(&p->level, p->pcm, samples, p->rate, volume, XZ_PLAYBACK_RADIO);
   if (!write_pcm(p, samples)) return false;
   p->bad = p->skipped = 0;
   p->frames++;
@@ -172,6 +181,7 @@ static void consume(void *arg) {
     if (!available && finished) break;
     if (!available && !buffering) {
       ++p->underruns; buffering = true; p->fade = HAL_AUDIO_DUPLEX_FRAMES;
+      p->level.extra_q8 = 0;
       p->output_used = 0; // Never resume with an unfaded partial block after silence.
     }
     unsigned prefill = first_fill ? capacity(p) * 3u / 4u : capacity(p) / 2u;
@@ -226,7 +236,7 @@ static bool stream_once(const xz_config_t *config, const xz_station_t *station, 
   *retry = false;
   if (!config->audio || !config->acquire_audio || !config->release_audio || !station)
     return false;
-  // The voice worker already owns a 28 KiB stack. Its Opus/ASR frames have
+  // The voice worker already owns a 27 KiB stack. Its Opus/ASR frames have
   // returned before this function; reuse that storage for PCM and the queue.
   player_t state = {.config = config};
   player_t *p = &state;

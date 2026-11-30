@@ -16,6 +16,8 @@
 #include "esp_timer.h"
 #include "esp_mac.h"
 #include "esp_app_desc.h"
+#include "esp_ota_ops.h"
+#include "esp_image_format.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
@@ -988,6 +990,39 @@ static void plays_restart_device(void *user) {
     (void)user;
     esp_restart();
 }
+static xz_installer_status_t plays_installer_status(void *user) {
+    (void)user;
+    const esp_partition_t *recovery = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, "recovery");
+    const esp_partition_t *netcfg = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "netcfg");
+    if (!recovery || !netcfg) {
+        // A failed SDK partition iterator can also return NULL. Only direct a
+        // user to migrate when we recognize the actual legacy factory layout.
+        const esp_partition_t *factory = esp_partition_find_first(
+            ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, "factory");
+        return factory && factory->address == 0x10000 && factory->size == 0x300000
+            ? XZ_INSTALLER_LEGACY : XZ_INSTALLER_RETRY;
+    }
+    if (recovery->address != 0x6c0000 || recovery->size != 0x140000 ||
+        netcfg->address != 0x6bc000 || netcfg->size != 0x4000) return XZ_INSTALLER_RETRY;
+    uint32_t first_word;
+    if (esp_partition_read(recovery, 0, &first_word, sizeof first_word) != ESP_OK) return XZ_INSTALLER_RETRY;
+    if (first_word == UINT32_MAX) return XZ_INSTALLER_EMPTY;
+    if ((first_word & 0xff) != ESP_IMAGE_HEADER_MAGIC) return XZ_INSTALLER_INVALID;
+    esp_app_desc_t desc;
+    esp_err_t err = esp_ota_get_partition_description(recovery, &desc);
+    if (err == ESP_ERR_NOT_FOUND) return XZ_INSTALLER_INVALID;
+    if (err != ESP_OK) return XZ_INSTALLER_RETRY;
+    if (strncmp(desc.project_name, "AI-Passport-Recovery", sizeof desc.project_name))
+        return XZ_INSTALLER_INVALID;
+    esp_partition_pos_t slot = { .offset = recovery->address, .size = recovery->size };
+    esp_image_metadata_t metadata;
+    err = esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &slot, &metadata);
+    if (err == ESP_OK) return XZ_INSTALLER_READY;
+    ESP_LOGW(TAG, "Installer verification returned %s", esp_err_to_name(err));
+    return err == ESP_ERR_IMAGE_INVALID ? XZ_INSTALLER_INVALID : XZ_INSTALLER_RETRY;
+}
 static void on_image_screen(void *screen, void *user) {
     (void)user;
     platform_lvgl_nav_enable(false);
@@ -1234,7 +1269,7 @@ static void music_player_task(void *arg) {
 
 static unsigned plays_get_volume(void *user) {
     (void)user;
-    return s_profile.volume;
+    return atomic_load_explicit(&s_au.volume, memory_order_relaxed);
 }
 static bool apply_volume(void *user, unsigned volume) {
     (void)user;
@@ -2872,7 +2907,8 @@ void app_run(void) {
 
 #if PERIPH_DISPLAY
     app_plays_config_t plays_config = {.exit = on_plays_exit, .portal_activity = note_portal_activity,
-        .voice_home = PASSPORT_XIAOZHI_EDITION, .restart_device = plays_restart_device};
+        .voice_home = PASSPORT_XIAOZHI_EDITION, .restart_device = plays_restart_device,
+        .installer_status = XZ_INSTALLER_ENTRY_ENABLED ? plays_installer_status : NULL};
     plays_config.get_brightness = plays_get_brightness;
     plays_config.set_brightness = plays_set_brightness;
     plays_config.preview_brightness = plays_preview_brightness;

@@ -107,6 +107,8 @@ CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+# The provisioning portal serves plain HTTP. All authenticated TLS sessions are outbound.
+CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
 # Keep the full server-record receive limit. ESP-TLS fragments writes to the

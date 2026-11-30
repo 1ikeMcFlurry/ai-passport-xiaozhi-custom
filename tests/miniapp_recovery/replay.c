@@ -48,6 +48,7 @@ static uint8_t flash[0x800000],*bin,*app,*old,*initial;
 static size_t bin_size,app_size,old_size,initial_size,available,cursor,chunk=4096;
 static unsigned ops,reboots,verified,status_code=200;
 static bool reject_app;
+static uint8_t *protected_snapshot;
 typedef void *esp_http_client_handle_t;
 static void *esp_http_client_init(const esp_http_client_config_t *c){assert(c->buffer_size==4096);return &cursor;}
 static int esp_http_client_open(void *client,int len){assert(client==&cursor&&!len);cursor=0;return ESP_OK;}
@@ -103,12 +104,40 @@ static void verify_contents(void){
         if(q->copy&&n)assert(!memcmp(flash+q->target,bin+q->source,n));
         for(size_t j=q->copy?n:0;j<q->size;j++)assert(flash[q->target+j]==0xff);
     }
-    for(size_t j=0;j<0x8000;j++)assert(flash[j]==0xa5);
-    for(size_t j=INSTALL_BACKUP+0x1000;j<sizeof flash;j++)assert(flash[j]==0xa5);
+    for(size_t j=0;j<0x8000;j++)assert(flash[j]==(protected_snapshot?protected_snapshot[j]:0xa5));
+    for(size_t j=INSTALL_BACKUP+0x1000;j<sizeof flash;j++)
+        assert(flash[j]==(protected_snapshot?protected_snapshot[j]:0xa5));
     assert(!marked()&&verified>0);
 }
+static void install_and_compare(void) {
+    available=bin_size;
+    work_t w=offer();
+    assert(download_application(&w)==ESP_OK);
+    verify_contents();
+}
+static void round_trip(char **paths) {
+    size_t size;
+    uint8_t *resident=read_file(paths[0],&size);
+    assert(size>0x6c0000 && size<=sizeof flash && resident[0x6c0000]==0xe9);
+    memset(flash,0xff,sizeof flash);
+    memcpy(flash,resident,size);
+    free(resident);
+    memset(flash+0x6bc000,0x5a,0x4000); // distinguish preserved network data from erased bytes
+    protected_snapshot=malloc(sizeof flash);assert(protected_snapshot);
+    memcpy(protected_snapshot,flash,sizeof flash);
+    install_and_compare();
+    uint8_t *xiaozhi_bin=bin, *xiaozhi_app=app;
+    size_t xiaozhi_size=bin_size, xiaozhi_app_size=app_size;
+    bin=read_file(paths[1],&bin_size);app=read_file(paths[2],&app_size);
+    install_and_compare();
+    free(bin);free(app);
+    bin=xiaozhi_bin;bin_size=xiaozhi_size;app=xiaozhi_app;app_size=xiaozhi_app_size;
+    install_and_compare();
+    free(protected_snapshot);protected_snapshot=NULL;
+    puts("PASS: resident flash -> XiaoZhi -> different community play -> XiaoZhi. All application, resource, bootloader, netcfg and resident installer bytes compared.");
+}
 int main(int argc,char **argv){
-    assert(argc==6);bin=read_file(argv[1],&bin_size);app=read_file(argv[2],&app_size);
+    assert(argc==6 || argc==9);bin=read_file(argv[1],&bin_size);app=read_file(argv[2],&app_size);
     initial=read_file(argv[3],&initial_size);old=read_file(argv[4],&old_size);
     assert(initial_size>=INSTALL_TABLE_SIZE&&table_md5(initial,false));work_t w=offer();
     reset_flash();status_code=302;assert(download_application(&w)==ESP_ERR_INVALID_RESPONSE&&!ops);
@@ -130,5 +159,6 @@ int main(int argc,char **argv){
     reject_app=false;assert(download_application(&w)==ESP_OK);verify_contents();
     FILE *f=fopen(argv[5],"wb");assert(f&&fwrite(flash,1,sizeof flash,f)==sizeof flash);fclose(f);
     puts("PASS: upstream accepts merged BIN; all installed resource bytes, protected boot/Wi-Fi/Recovery, table integrity, truncated download, failed SHA/image, rejected old image and retry.");
+    if (argc==9) round_trip(argv+6);
     return 0;
 }

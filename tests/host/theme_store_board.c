@@ -2,6 +2,9 @@
 #include "theme_store_stubs.h"
 #include "xz_theme.h"
 #include <assert.h>
+static bool tls_workspace;
+bool xz_codec_memory_loan_begin(void){assert(!tls_workspace);tls_workspace=true;return true;}
+bool xz_codec_memory_loan_end(void){assert(tls_workspace);tls_workspace=false;return true;}
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

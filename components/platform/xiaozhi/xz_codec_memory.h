@@ -8,24 +8,29 @@ typedef struct {
   size_t small_used, small_live, small_peak;
 } xz_codec_memory_stats_t;
 
-// Reserve24KiB for codec state before network/TLS fragments heap. Small (<=64B)
-// owner codec allocations use at most8 tracked system allocations, reclaimed at end.
-// Internal16-byte alignment leaves24560..24576 usable bytes; end frees the
-// original complete allocation, never the aligned interior pointer.
+// The firmware provides a 16-byte-aligned 24 KiB workspace. The current owner
+// uses it for codec state and at most eight small heap-backed codec wrappers.
 bool xz_codec_memory_begin(void);
+// Between turns of the same online worker, retain only the clean contiguous
+// reservation. The next begin reuses it; full worker exit calls end.
+bool xz_codec_memory_park(void);
 // Call after codec handles and network work are closed, before restoring BLE.
 // A false result reports leaked allocations; the owning session is reclaimed.
 bool xz_codec_memory_end(void);
 void xz_codec_memory_snapshot(xz_codec_memory_stats_t *out);
+// Theme decoding borrows the same cleared workspace while voice and TLS are idle.
+void *xz_image_scratch_alloc(size_t size);
+void xz_image_scratch_free(void *memory);
 
-// An idle owner may lend this reserved region to one synchronous HTTPS request.
-// The reservation stays intact; other tasks and persistent JSON allocations
-// cannot split the block that the next Opus encoder needs. End only after the
-// HTTP client has been cleaned up. Without an active arena begin returns false.
+// A synchronous HTTPS request can borrow the workspace from its voice session
+// or claim it when it has no owner. Other tasks use their normal TLS allocator.
+// End after HTTP cleanup to return the standalone workspace or resume voice.
 bool xz_codec_memory_loan_begin(void);
+// Only an empty or parked voice workspace can serve the boot notification.
+bool xz_codec_memory_idle_loan_begin(void);
 bool xz_codec_memory_loan_end(void);
-// After voice codecs close, reserve this region for radio TLS while its MP3
-// decoder uses ordinary heap. Reset by end(); only the owning worker may switch.
+// After voice codecs close, let the radio share storage with the transport.
+// Its 8 KiB work buffer can occupy the tail if a separate allocation fails.
 bool xz_codec_memory_network_only(void);
 bool xz_codec_memory_radio_enter(void);
 void xz_codec_memory_radio_leave(void);

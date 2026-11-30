@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef ESP_PLATFORM
+#include "xz_codec_memory.h"
 #include "esp_rom_crc.h"
 #include "miniz.h"
 #include "freertos/FreeRTOS.h"
@@ -11,6 +12,8 @@
 #define CRC(ptr, n) esp_rom_crc32_le(0, (ptr), (n))
 #else
 #include <zlib.h>
+static void *xz_image_scratch_alloc(size_t n) { return calloc(1, n); }
+static void xz_image_scratch_free(void *p) { free(p); }
 #define CRC(ptr, n) crc32(0, (ptr), (n))
 #endif
 enum { EDGE = XZ_ICON_EDGE, PIXELS = EDGE * EDGE, MAX_EDGE = 240 };
@@ -221,7 +224,7 @@ bool xz_theme_decode_png(xz_blob_t b, unsigned edge, xz_frame_writer sink, void 
       return false;
   }
   enum { WINDOW = 32768 };
-  png_work_t *s = calloc(1, sizeof *s + edge * edge * sizeof(xz_rgba_t));
+  png_work_t *s = xz_image_scratch_alloc(sizeof *s + edge * edge * sizeof(xz_rgba_t));
   uint8_t *window = malloc(WINDOW);
 #ifdef ESP_PLATFORM
   tinfl_decompressor *z = malloc(sizeof *z);
@@ -276,7 +279,7 @@ end:
 #ifndef ESP_PLATFORM
   if (initialized) inflateEnd(z);
 #endif
-  free(z); free(window); free(s);
+  free(z); free(window); xz_image_scratch_free(s);
   return ok;
 }
 typedef struct {
@@ -405,7 +408,7 @@ static bool decode_gif(xz_blob_t b, unsigned limit, xz_frame_writer sink, void *
     return false;
   const uint8_t *palette = p;
   p += 3 * palette_n;
-  gif_work_t *work = calloc(1, sizeof *work);
+  gif_work_t *work = xz_image_scratch_alloc(sizeof *work);
   if (!work)
     return false;
   fit_t f = fit(w, h, EDGE);
@@ -479,7 +482,7 @@ static bool decode_gif(xz_blob_t b, unsigned limit, xz_frame_writer sink, void *
     delay = 100;
     disposal = 0;
   }
-  free(work);
+  xz_image_scratch_free(work);
   return ok;
 }
 bool xz_theme_decode_image(xz_blob_t b, unsigned limit, xz_frame_writer sink, void *user) {

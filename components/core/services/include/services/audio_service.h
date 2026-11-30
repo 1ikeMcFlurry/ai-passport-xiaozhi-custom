@@ -3,11 +3,12 @@
 #include "hal/hal_audio.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <stdatomic.h>
 
 // 音频业务:封装采样率/音量等配置,屏蔽具体 codec。
 typedef struct {
     hal_audio_t *audio;
-    uint8_t      volume;
+    atomic_uint  volume;
 } audio_service_t;
 
 void audio_service_init(audio_service_t *, hal_audio_t *);

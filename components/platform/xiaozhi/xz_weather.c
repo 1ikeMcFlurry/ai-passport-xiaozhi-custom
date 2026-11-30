@@ -3,6 +3,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#if CONFIG_LIBC_NEWLIB
+#include <sys/reent.h>
+#endif
+#endif
+
+void xz_weather_release_task_cache(void) {
+#if defined(CONFIG_LIBC_NEWLIB) && defined(_REENT_SMALL) && !defined(_REENT_THREAD_LOCAL)
+  // The pinned C3 newlib reclaims its decimal freelist at task deletion, but
+  // omits the separate powers-of-five chain used by strtod / float formatting.
+  // Detach only the exiting voice task's chain, after its last conversion.
+  struct _reent *task = __getreent();
+  if (!task || !task->_mp) return;
+  struct _Bigint *node = _REENT_MP_P5S(task);
+  _REENT_MP_P5S(task) = NULL;
+  while (node) {
+    struct _Bigint *next = node->_next;
+    free(node);
+    node = next;
+  }
+#endif
+}
 
 const char *xz_arg_text(const cJSON *args, const char *key) {
   const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, key);
@@ -33,26 +56,42 @@ bool xz_url_encode(char *out, size_t capacity, const char *text) {
 
 typedef struct {
   char *data;
-  size_t used, capacity;
-  bool overflow;
+  size_t used, capacity, limit;
+  bool failed;
 } body_t;
 static bool collect(const char *data, size_t length, void *arg) {
   body_t *body = arg;
-  if (length >= body->capacity - body->used) {
-    body->overflow = true;
+  if (!length) return true;
+  if (length >= body->limit - body->used) {
+    body->failed = true;
     return false;
+  }
+  size_t needed = body->used + length + 1;
+  if (needed > body->capacity) {
+    // Grow in small steps after TLS connects. Both limits include the final NUL.
+    size_t capacity = (needed + 255u) & ~(size_t)255u;
+    if (capacity > body->limit) capacity = body->limit;
+    char *next = realloc(body->data, capacity);
+    if (!next && capacity > needed) {
+      capacity = needed;
+      next = realloc(body->data, capacity);
+    }
+    if (!next) {
+      body->failed = true;
+      return false;
+    }
+    body->data = next;
+    body->capacity = capacity;
   }
   memcpy(body->data + body->used, data, length);
   body->used += length;
   body->data[body->used] = 0;
   return true;
 }
-static cJSON *read_json(const char *url, size_t capacity) {
-  body_t body = {.data = calloc(1, capacity), .capacity = capacity};
-  if (!body.data)
-    return NULL;
+cJSON *xz_read_json(const char *url, size_t limit) {
+  body_t body = {.limit = limit};
   bool ok = xz_http_visit(url, collect, &body);
-  cJSON *json = ok && !body.overflow ? cJSON_ParseWithOpts(body.data, NULL, true) : NULL;
+  cJSON *json = ok && !body.failed && body.used ? cJSON_ParseWithOpts(body.data, NULL, true) : NULL;
   free(body.data);
   return json;
 }
@@ -74,7 +113,7 @@ static city_result_t lookup(const char *name, const char *region, xz_city_t *out
     return CITY_UNAVAILABLE;
   snprintf(url, sizeof url,
            "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=5&language=zh", encoded);
-  cJSON *json = read_json(url, 6144);
+  cJSON *json = xz_read_json(url, 6144);
   if (!json) {
     snprintf(reply, cap, "城市查询暂不可用，请稍后再试。");
     return CITY_UNAVAILABLE;
@@ -197,7 +236,7 @@ bool xz_weather_query(const cJSON *args, char *reply, size_t cap) {
       "forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m,weather_code&daily=temperature_"
       "2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=2",
       city.lat_e5 / 100000., city.lon_e5 / 100000.);
-  cJSON *json = read_json(url, 3072);
+  cJSON *json = xz_read_json(url, 3072);
   const cJSON *current = cJSON_GetObjectItemCaseSensitive(json, "current"),
               *daily = cJSON_GetObjectItemCaseSensitive(json, "daily");
   double temp = numeric(current, "temperature_2m"), code = numeric(current, "weather_code"), low[2],

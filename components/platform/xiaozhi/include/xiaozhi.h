@@ -18,7 +18,7 @@ typedef enum {
   XZ_FAREWELL,
   XZ_BOOT,
   XZ_WELCOME,
-  XZ_RADIO
+  XZ_RADIO, XZ_UPDATING, XZ_UPDATE_RESULT, XZ_RECONNECT_WIFI, XZ_INSTALLING_UPDATE
 } xz_phase_t;
 // Preserved when phase becomes ERROR, so a cloud/voice failure cannot be
 // presented as lost Wi-Fi credentials. WIFI is the zero-initialized stage.
@@ -29,8 +29,9 @@ typedef struct {
   xz_stage_t stage;
   unsigned avatar, revision, emotion;
   bool restart_required, wifi_saved;
-  bool natural_interrupt, output_active;
+  bool natural_interrupt, output_active, reconnecting_wifi, update_available;
   unsigned volume;
+  const char *firmware_version;  // Static version string from the running build.
   char detail[320], code[24], hotspot[32], password[12];
 } xz_view_t;
 typedef struct {
@@ -50,6 +51,10 @@ typedef struct {
 unsigned xiaozhi_play_startup_sound(void);
 void xiaozhi_init(const xz_config_t *config);
 bool xiaozhi_start(bool configure_wifi);
+bool xiaozhi_start_update(void);
+// Switch the live worker after releasing voice resources. False when a new worker is needed.
+bool xiaozhi_switch_update(bool check);
+bool xiaozhi_switch_setup(void);
 // Call start/service only from the plays worker, without the LVGL lock.
 // service reclaims the finished voice task before rebuilding Bluetooth.
 void xiaozhi_service(void);

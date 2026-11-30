@@ -23,10 +23,13 @@ static void assert_face(unsigned face) {
 }
 
 static unsigned flushed_pixels;
+static uint16_t menu_dot_pixel;
 static uint16_t mouth_pixels[17][21];
 static void flush(lv_display_t *d,const lv_area_t *a,uint8_t *p){
     flushed_pixels+=(a->x2-a->x1+1)*(a->y2-a->y1+1);collect_gauge(a,p);
     const uint16_t *src=(const uint16_t *)p;int stride=a->x2-a->x1+1;
+    if(a->x1<=219&&219<=a->x2&&a->y1<=284&&284<=a->y2)
+        menu_dot_pixel=src[(284-a->y1)*stride+219-a->x1];
     for(int y=173;y<=189;y++)if(y>=a->y1&&y<=a->y2)
         for(int x=112;x<=132;x++)if(x>=a->x1&&x<=a->x2)
             mouth_pixels[y-173][x-112]=src[(y-a->y1)*stride+x-a->x1];
@@ -130,10 +133,56 @@ static void check_speaker_sync(unsigned rate) {
            rate,(int)(opened-first_sound_us),(int)(closed-last_sound_us));
     ui_xiaozhi_close();
 }
+static void check_update_notice(void) {
+    unsigned key_value=0;
+    xz_view_t v={.phase=XZ_STANDBY,.revision=1,.volume=95};
+    ui_xiaozhi_open(&v,&face_art);settle();
+    lv_obj_t *face=find_face(lv_screen_active());
+    uint16_t unmarked=menu_dot_pixel;
+    v.update_available=true;flushed_pixels=0;
+    ui_xiaozhi_update(&v,&face_art);settle();
+    assert(menu_dot_pixel!=unmarked&&face==find_face(lv_screen_active()));
+    assert(flushed_pixels>0&&flushed_pixels<240*40);
+    ui_xiaozhi_key(UI_PLAY_BACK,&key_value);settle();
+    lv_obj_t *tag=label(lv_screen_active(),"新版本");
+    lv_obj_t *update=label(lv_screen_active(),"检查更新");
+    assert(tag&&update&&lv_obj_get_parent(tag)==lv_obj_get_parent(update));
+    assert(lv_obj_get_y(lv_obj_get_parent(update))==99);
+    lv_area_t a,b;lv_obj_get_coords(update,&a);lv_obj_get_coords(tag,&b);assert(a.x2<b.x1);
+    bounds(lv_screen_active());
+    ui_xiaozhi_key(UI_PLAY_DOWN,&key_value);
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&key_value)==UI_XZ_UPDATE);
+    v.phase=XZ_UPDATE_RESULT;v.revision++;strcpy(v.detail,"官网暂无更新");
+    v.update_available=false;ui_xiaozhi_update(&v,&face_art);
+    ui_xiaozhi_key(UI_PLAY_DOWN,&key_value);
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&key_value)==UI_XZ_UPDATE_BACK);
+    settle();assert(!label(lv_screen_active(),"新版本"));
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&key_value)==UI_XZ_UPDATE); // focus follows the action
+    assert(ui_xiaozhi_key(UI_PLAY_BACK,&key_value)==UI_XZ_UPDATE_BACK);
+    ui_xiaozhi_key(UI_PLAY_BACK,&key_value);
+    v.phase=XZ_STANDBY;v.revision++;ui_xiaozhi_update(&v,&face_art);settle();
+    assert(menu_dot_pixel==unmarked);
+    ui_xiaozhi_key(UI_PLAY_BACK,&key_value);ui_xiaozhi_key(UI_PLAY_DOWN,&key_value); // Volume
+    v.update_available=true;ui_xiaozhi_update(&v,&face_art);settle();
+    ui_xiaozhi_key(UI_PLAY_OK,&key_value);settle();
+    assert(label(lv_screen_active(),"95")); // notification during navigation cannot steal the key
+    ui_xiaozhi_key(UI_PLAY_BACK,&key_value);ui_xiaozhi_key(UI_PLAY_DOWN,&key_value);
+    ui_xiaozhi_key(UI_PLAY_OK,&key_value);settle();assert(label(lv_screen_active(),"按键打断"));
+    ui_xiaozhi_key(UI_PLAY_BACK,&key_value);ui_xiaozhi_key(UI_PLAY_DOWN,&key_value);
+    ui_xiaozhi_key(UI_PLAY_OK,&key_value);settle();assert(label(lv_screen_active(),"智能体设置"));
+    ui_xiaozhi_key(UI_PLAY_BACK,&key_value);ui_xiaozhi_key(UI_PLAY_DOWN,&key_value);
+    ui_xiaozhi_key(UI_PLAY_OK,&key_value);settle();assert(label(lv_screen_active(),"屏幕亮度"));
+    ui_xiaozhi_key(UI_PLAY_BACK,&key_value);ui_xiaozhi_key(UI_PLAY_DOWN,&key_value);
+    ui_xiaozhi_key(UI_PLAY_OK,&key_value);settle();assert(label(lv_screen_active(),"休眠时间"));
+    ui_xiaozhi_close();settle();
+}
 static void check_device_settings(void) {
- unsigned value=0;xz_view_t v={.phase=XZ_STANDBY,.volume=95,.revision=1};
+ unsigned value=0;xz_view_t v={.phase=XZ_STANDBY,.volume=95,.revision=1,.firmware_version="2.1.0.42"};
  ui_xiaozhi_set_device_settings(100,5);ui_xiaozhi_open(&v,&face_art);
  ui_xiaozhi_key(UI_PLAY_BACK,&value);
+ settle();
+ lv_obj_t *title=label(lv_screen_active(),"小智设置  2.1.0.42");
+ assert(title && lv_obj_get_height(title)==lv_font_get_line_height(&ui_font_title));
  for(unsigned i=0;i<4;i++)ui_xiaozhi_key(UI_PLAY_DOWN,&value);
  ui_xiaozhi_key(UI_PLAY_OK,&value);settle();assert(has_text(lv_screen_active(),"屏幕亮度")&&has_text(lv_screen_active(),"100"));
  assert(ui_xiaozhi_key(UI_PLAY_DOWN,&value)==UI_XZ_BRIGHTNESS_PREVIEW&&value==95);
@@ -152,7 +201,88 @@ static void check_device_settings(void) {
  settle();assert(has_text(lv_screen_active(),"不自动休眠"));
  assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_SLEEP&&value==0);
  ui_xiaozhi_set_device_settings(10,0);ui_xiaozhi_setting_result(true);
+ ui_xiaozhi_key(UI_PLAY_DOWN,&value);
+#if XZ_INSTALLER_ENTRY_ENABLED
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_CHECK_INSTALLER);
+ assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&value)==UI_XZ_NONE);
+ const xz_installer_status_t states[]={XZ_INSTALLER_LEGACY,XZ_INSTALLER_EMPTY,XZ_INSTALLER_INVALID,XZ_INSTALLER_RETRY};
+ const char *messages[]={"这张卡使用旧分区","安装器分区是空的","安装器镜像无效","安装器检查未完成"};
+ for(unsigned i=0;i<4;i++) {
+   ui_xiaozhi_set_installer_status(states[i]);settle();bounds(lv_screen_active());
+   assert(has_text(lv_screen_active(),messages[i]));
+   assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&value)==UI_XZ_NONE);
+ }
+ assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&value)==UI_XZ_NONE);
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_CHECK_INSTALLER);
+ ui_xiaozhi_key(UI_PLAY_DOWN,&value);
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_CHECK_INSTALLER);
+ ui_xiaozhi_set_installer_status(XZ_INSTALLER_READY);settle();bounds(lv_screen_active());
+ assert(has_text(lv_screen_active(),"微信扫码打开小程序"));
+ assert(has_text(lv_screen_active(),"App 安装软件 → 扫一扫安装"));
+ assert(has_text(lv_screen_active(),"按 App 提示扫这张卡的设备码"));
+ assert(has_text(lv_screen_active(),"按住上键至安装界面出现"));
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_NONE);
+ assert(ui_xiaozhi_key(UI_PLAY_UP,&value)==UI_XZ_NONE);
+ assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&value)==UI_XZ_ENTER_INSTALLER);
+ ui_xiaozhi_key(UI_PLAY_BACK,&value);
+ ui_xiaozhi_key(UI_PLAY_DOWN,&value);
+#endif
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_UPDATE);settle();
+ assert(has_text(lv_screen_active(),"检查更新"));
+ assert(has_text(lv_screen_active(),"正在检查更新"));
+ xz_view_t checked={.phase=XZ_UPDATING,.revision=2};
+ strcpy(checked.detail,"正在检查官网小智版本");
+ ui_xiaozhi_update(&checked,NULL);settle();
+ assert(has_text(lv_screen_active(),"正在检查官网小智版本"));
+ assert(lv_obj_get_style_text_font(label(lv_screen_active(),"正在检查官网小智版本"),0)==&ui_font_title);
+ assert(has_text(lv_screen_active(),"."));
+ const char *dots[]={"..","...","."};
+ for(unsigned i=0;i<3;i++){
+     lv_tick_inc(360);lv_timer_handler();lv_obj_update_layout(lv_screen_active());bounds(lv_screen_active());
+     assert(has_text(lv_screen_active(),dots[i]));
+ }
+ checked.phase=XZ_UPDATE_RESULT;checked.revision++;strcpy(checked.detail,"官网暂无更新");
+ ui_xiaozhi_update(&checked,NULL);settle();assert(has_text(lv_screen_active(),"官网暂无更新"));
+ assert(!has_text(lv_screen_active(),".")&&!has_text(lv_screen_active(),"..")&&!has_text(lv_screen_active(),"..."));
+ assert(lv_obj_get_style_text_font(label(lv_screen_active(),"官网暂无更新"),0)==&ui_font_title);
+ lv_obj_t *retry = label(lv_screen_active(),"重试");
+ lv_obj_t *back = label(lv_screen_active(),"返回");
+ assert(retry && back && lv_obj_get_x(lv_obj_get_parent(retry)) < lv_obj_get_x(lv_obj_get_parent(back)));
+ assert(ui_xiaozhi_key(UI_PLAY_DOWN,&value)==UI_XZ_NONE);
+ assert(lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_parent(back),0),lv_color_hex(XZ_UI_ACCENT)));
+ assert(ui_xiaozhi_key(UI_PLAY_UP,&value)==UI_XZ_NONE);
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_UPDATE);
+ ui_xiaozhi_update(&checked,NULL); // A stale snapshot must not restore the previous result.
+ settle();assert(has_text(lv_screen_active(),"正在检查更新"));
+ assert(!has_text(lv_screen_active(),"官网暂无更新"));
+ assert(has_text(lv_screen_active(),"返回")&&!has_text(lv_screen_active(),"重试"));
+ assert(ui_xiaozhi_key(UI_PLAY_DOWN,&value)==UI_XZ_NONE);
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_UPDATE_BACK);
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_UPDATE);
+ checked.revision++;strcpy(checked.detail,"官网连接超时或中断");ui_xiaozhi_update(&checked,NULL);
+ assert(ui_xiaozhi_key(UI_PLAY_UP,&value)==UI_XZ_NONE);
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_UPDATE_BACK);
+ assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_UPDATE);
+ checked.phase=XZ_INSTALLING_UPDATE;checked.revision++;strcpy(checked.detail,"正在进入安装");
+ ui_xiaozhi_update(&checked,NULL);settle();
+ assert(!has_text(lv_screen_active(),"返回") && ui_xiaozhi_key(UI_PLAY_BACK,&value)==UI_XZ_NONE);
+ checked.phase=XZ_UPDATE_RESULT;checked.revision++;ui_xiaozhi_update(&checked,NULL);
+ assert(ui_xiaozhi_key(UI_PLAY_BACK,&value)==UI_XZ_UPDATE_BACK);
+ ui_xiaozhi_update(&v,&face_art);
  ui_xiaozhi_key(UI_PLAY_DOWN,&value);settle();assert(has_text(lv_screen_active(),"返回"));
+#if !XZ_INSTALLER_ENTRY_ENABLED
+ const char *cycle[]={"返回","重新配网","调整音量","打断方式","智能体设置","屏幕亮度","休眠时间","检查更新"};
+ ui_xiaozhi_set_installer_status(XZ_INSTALLER_READY);
+ for (unsigned i=0;i<sizeof cycle/sizeof cycle[0];++i) {
+     settle();bounds(lv_screen_active());
+     lv_obj_t *selected=label(lv_screen_active(),cycle[i]);assert(selected);
+     assert(lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_parent(selected),0),lv_color_hex(XZ_UI_ACCENT)));
+     assert(!has_text(lv_screen_active(),"小程序/App 装玩法"));
+     assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&value)==UI_XZ_NONE);
+     assert(ui_xiaozhi_key(UI_PLAY_DOWN,&value)==UI_XZ_NONE);
+ }
+ settle();assert(has_text(lv_screen_active(),"4-8/8   上下选择"));
+#endif
  ui_xiaozhi_key(UI_PLAY_OK,&value);settle();assert(has_text(lv_screen_active(),"对话"));
  ui_xiaozhi_close();
 }
@@ -195,6 +325,7 @@ int main(void){
     check_speaker_sync(16000);check_speaker_sync(24000);
     check_male_mouth();
     check_device_settings();
+    check_update_notice();
     check_theme_failure_hints();
     unsigned avatar=0;lv_mem_monitor_t first,last;
     ui_xiaozhi_set_battery(12,1); v.phase=XZ_BOOT;
@@ -203,7 +334,18 @@ int main(void){
     assert(!ui_xiaozhi_welcome_drawn()); settle();assert(ui_xiaozhi_welcome_drawn());
     lv_obj_t *welcome_cta=label(lv_screen_active(),"配置网络"); assert(welcome_cta);
     assert(lv_obj_get_y(lv_obj_get_parent(welcome_cta))>lv_obj_get_y(find_face(lv_screen_active()))+144);
-    assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_NONE && ui_xiaozhi_key(UI_PLAY_BACK,&avatar)==UI_XZ_NONE);
+    assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_NONE);
+#if XZ_INSTALLER_ENTRY_ENABLED
+    assert(ui_xiaozhi_key(UI_PLAY_BACK,&avatar)==UI_XZ_CHECK_INSTALLER);
+    ui_xiaozhi_set_installer_status(XZ_INSTALLER_READY);settle();
+    assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_NONE && label(lv_screen_active(),"配置网络"));
+#else
+    assert(!has_text(lv_screen_active(),"长按右下键可用手机装玩法"));
+    assert(ui_xiaozhi_key(UI_PLAY_BACK,&avatar)==UI_XZ_NONE);
+    ui_xiaozhi_set_installer_status(XZ_INSTALLER_READY);
+    assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&avatar)==UI_XZ_NONE);
+    settle();assert(has_text(lv_screen_active(),"配置网络")&&!has_text(lv_screen_active(),"手机安装玩法"));
+#endif
     assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_BEGIN_SETUP && !label(lv_screen_active(),"菜单"));
     ui_xiaozhi_set_battery(30,2);settle();assert_gauge(30,2);assert(!label(lv_screen_active(),"30%"));
     ui_xiaozhi_set_battery(-1,0);settle();assert_gauge(-1,0);ui_xiaozhi_close();
@@ -221,6 +363,12 @@ int main(void){
     ui_xiaozhi_set_battery(87,5);settle();assert_gauge(87,5);
     assert(lv_obj_get_y(prompt)<lv_obj_get_y(ssid)&&lv_obj_get_y(ssid)<lv_obj_get_y(address)&&lv_obj_get_y(address)<lv_obj_get_y(wifi));
     assert(!has_text(lv_screen_active(),"密码 12345678"));
+    assert(label(lv_screen_active(),"返回") && ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_CANCEL_SETUP);
+    v.phase=XZ_RECONNECT_WIFI;v.wifi_saved=true;v.revision++;
+    strcpy(v.detail,"正在尝试已保存的网络");
+    ui_xiaozhi_update(&v,NULL);settle();bounds(lv_screen_active());
+    assert(has_text(lv_screen_active(),"正在重连 Wi-Fi") && !has_text(lv_screen_active(),"192.168.4.1"));
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_WIFI);
     ui_xiaozhi_close();v.phase=XZ_READY;strcpy(v.detail,"你好，今天想聊些什么？");
     v.phase=XZ_BIND;strcpy(v.code,"123456");ui_xiaozhi_open(&v,NULL);settle();
     assert(has_text(lv_screen_active(),"联网成功"));
@@ -453,9 +601,19 @@ int main(void){
     settle();assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_VOLUME&&avatar==100);
     v.volume=100;ui_xiaozhi_update(&v,&face_art);ui_xiaozhi_setting_result(true);settle();
     ui_xiaozhi_key(UI_PLAY_DOWN,&avatar);ui_xiaozhi_key(UI_PLAY_DOWN,&avatar);ui_xiaozhi_key(UI_PLAY_OK,&avatar);settle();
-    assert(has_text(lv_screen_active(),"前往xiaozhi.me，\n进入控制台设置")&&!has_text(lv_screen_active(),"名字、角色和音色"));assert_gauge(87,5);
+    assert(has_text(lv_screen_active(),"xiaozhi.me")&&has_text(lv_screen_active(),"能正常对话就已绑定"));assert_gauge(87,5);
+    v.phase=XZ_BIND; v.stage=XZ_STAGE_BIND; strcpy(v.code,"123456");
+    v.revision++;ui_xiaozhi_update(&v,&face_art);settle();
+    assert(has_text(lv_screen_active(),"添加设备时输入")&&has_text(lv_screen_active(),"123456"));
+    strcpy(v.code,"654321");v.revision++;ui_xiaozhi_update(&v,&face_art);settle();
+    assert(has_text(lv_screen_active(),"654321")&&!has_text(lv_screen_active(),"123456"));
+    v.phase=XZ_ERROR;v.revision++;ui_xiaozhi_update(&v,&face_art);settle();
+    assert(!has_text(lv_screen_active(),"654321"));
+    v.phase=XZ_READY;v.code[0]=0;v.revision++;ui_xiaozhi_update(&v,&face_art);settle();
+    assert(has_text(lv_screen_active(),"能正常对话就已绑定")&&!has_text(lv_screen_active(),"654321"));
     ui_xiaozhi_key(UI_PLAY_BACK,&avatar);
-    for(unsigned n=0;n<3;n++)ui_xiaozhi_key(UI_PLAY_DOWN,&avatar);
+    // From agent settings, wrap upwards past Wi-Fi to the last row.
+    for(unsigned n=0;n<4;n++)ui_xiaozhi_key(UI_PLAY_UP,&avatar);
     assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_NONE); // Return is conversation, not Plays.
     v.phase=XZ_SPEAK;v.revision++;ui_xiaozhi_update(&v,&face_art);settle();
     assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_INTERRUPT);

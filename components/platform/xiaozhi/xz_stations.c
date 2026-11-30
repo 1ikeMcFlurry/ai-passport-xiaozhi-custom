@@ -23,12 +23,13 @@ enum { PRESETS = sizeof presets / sizeof presets[0], MAX_EXTRA = 9, PAGE = 3 };
 static uint8_t matches[PRESETS + MAX_EXTRA];
 static unsigned count, page_at, active;
 static bool queued;
-static xz_station_t *extra;
+typedef struct { const char *url; char name[]; } directory_station_t;
+static directory_station_t *extra[MAX_EXTRA];
 static unsigned extra_count;
 static char filter[64];
 static xz_station_t selected;
 static const char *label(unsigned i) {
-  return i < PRESETS ? presets[i].name : extra[i - PRESETS].name;
+  return i < PRESETS ? presets[i].name : extra[i - PRESETS]->name;
 }
 static bool alias(const char *list, const char *s) {
   size_t size = strlen(s);
@@ -95,7 +96,13 @@ static bool direct(const char *url) {
       return false;
   return xz_url_public(url);
 }
-static bool gather(const char *object) {
+static void clear_directory(void) {
+  while (extra_count) {
+    free(extra[--extra_count]);
+    extra[extra_count] = NULL;
+  }
+}
+static bool gather(const char *object, bool *failed) {
   cJSON *row = cJSON_Parse(object);
   const char *name = xz_arg_text(row, "name"), *url = xz_arg_text(row, "url_resolved");
   const cJSON *health = cJSON_GetObjectItemCaseSensitive(row, "lastcheckok"),
@@ -107,15 +114,20 @@ static bool gather(const char *object) {
     if ((unsigned char)name[p] < 32)
       valid = false;
   for (unsigned i = 0; valid && i < extra_count; i++)
-    if (!strcmp(extra[i].name, name) || !strcmp(extra[i].url, url))
+    if (!strcmp(extra[i]->name, name) || !strcmp(extra[i]->url, url))
       valid = false;
   if (valid && extra_count < MAX_EXTRA) {
-    xz_station_t *s = &extra[extra_count++];
-    strcpy(s->name, name);
-    strcpy(s->url, url);
+    size_t name_bytes = strlen(name) + 1;
+    directory_station_t *s = malloc(sizeof *s + name_bytes + strlen(url) + 1);
+    if (s) {
+      memcpy(s->name, name, name_bytes);
+      strcpy(s->name + name_bytes, url);
+      s->url = s->name + name_bytes;
+      extra[extra_count++] = s;
+    } else *failed = true;
   }
   cJSON_Delete(row);
-  return extra_count < MAX_EXTRA;
+  return !*failed && extra_count < MAX_EXTRA;
 }
 /* A directory row includes verbose metadata. Parse one bounded JSON object
  * at a time; braces inside escaped strings never affect framing. */
@@ -165,7 +177,7 @@ static bool rows(const char *data, size_t n, void *ctx) {
       s->depth++;
     else if (c == '}' && !--s->depth && !s->skipped) {
       s->row[s->used] = 0;
-      if (!gather(s->row)) {
+      if (!gather(s->row, &s->bad)) {
         s->done = true;
         return false;
       }
@@ -177,10 +189,6 @@ static bool directory(const char *query) {
   char encoded[192], url[384];
   if (!*query || !xz_url_encode(encoded, sizeof encoded, query))
     return false;
-  if (!extra)
-    extra = calloc(MAX_EXTRA, sizeof *extra);
-  if (!extra)
-    return false;
   const char *hosts[] = {"de1", "fi1"};
   for (unsigned i = 0; i < 2; i++) {
     snprintf(url, sizeof url,
@@ -189,16 +197,15 @@ static bool directory(const char *query) {
              "true&limit=15",
              hosts[i], encoded);
     rows_t parse = {0};
-    extra_count = 0;
     if (xz_http_visit(url, rows, &parse) && parse.done && !parse.bad)
       return true;
+    clear_directory();
   }
-  extra_count = 0;
   return false;
 }
 static void reset_list(void) {
   count = page_at = active = 0;
-  extra_count = 0;
+  clear_directory();
   queued = false;
 }
 static bool make_list(const char *city) {
@@ -237,17 +244,16 @@ void xz_radio_unqueue(void) { queued = false; }
 void xz_radio_forget(void) {
   reset_list();
   filter[0] = 0;
-  free(extra);
-  extra = NULL;
 }
 const xz_station_t *xz_radio_select(int step) {
   if (!count)
     return NULL;
   active = (unsigned)(((int)active + (step < 0 ? -1 : step > 0 ? 1 : 0) + (int)count) % (int)count);
   unsigned i = matches[active];
-  if (i >= PRESETS)
-    selected = extra[i - PRESETS];
-  else {
+  if (i >= PRESETS) {
+    strcpy(selected.name, extra[i - PRESETS]->name);
+    strcpy(selected.url, extra[i - PRESETS]->url);
+  } else {
     snprintf(selected.name, sizeof selected.name, "%s", presets[i].name);
     // Provider's public HTTP endpoint, also used by Passport OS. No user
     // credentials are sent. Directory-supplied HTTPS URLs remain unchanged.

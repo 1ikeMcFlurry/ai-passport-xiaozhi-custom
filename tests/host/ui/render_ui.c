@@ -291,7 +291,17 @@ int main(int argc, char **argv) {
     ui_xiaozhi_key(UI_PLAY_BACK,&setting_value);ui_xiaozhi_key(UI_PLAY_DOWN,&setting_value);
     screenshot("xiaozhi-settings-scrolled");check_label_bounds(lv_screen_active());
     ui_xiaozhi_key(UI_PLAY_OK,&setting_value);screenshot("xiaozhi-sleep-time");check_label_bounds(lv_screen_active());
+    ui_xiaozhi_key(UI_PLAY_BACK,&setting_value);ui_xiaozhi_key(UI_PLAY_DOWN,&setting_value);
+#if XZ_INSTALLER_ENTRY_ENABLED
+    ui_xiaozhi_key(UI_PLAY_OK,&setting_value);ui_xiaozhi_set_installer_status(XZ_INSTALLER_READY);
+    screenshot("xiaozhi-mobile-install");check_label_bounds(lv_screen_active());
+    ui_xiaozhi_set_installer_status(XZ_INSTALLER_EMPTY);
+    screenshot("xiaozhi-mobile-install-missing");check_label_bounds(lv_screen_active());
     ui_xiaozhi_key(UI_PLAY_BACK,&setting_value);ui_xiaozhi_key(UI_PLAY_BACK,&setting_value);
+#else
+    screenshot("xiaozhi-settings-last");check_label_bounds(lv_screen_active());
+    ui_xiaozhi_key(UI_PLAY_OK,&setting_value);
+#endif
     voice.phase=XZ_READY; voice.avatar=1; voice.revision++;
     strcpy(voice.detail,"你好，今天想聊些什么？");
     ui_xiaozhi_update(&voice,voice_art(1)); screenshot("xiaozhi-male");

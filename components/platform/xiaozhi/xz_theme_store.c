@@ -1,5 +1,6 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "xz_codec_memory.h"
 #include "esp_partition.h"
 #include "esp_rom_crc.h"
 #include "esp_system.h"
@@ -360,6 +361,7 @@ bool xz_theme_download(const atomic_bool *stop) {
                                   .buffer_size = 1024,
                                   .buffer_size_tx = 768,
                                   .disable_auto_redirect = true};
+  bool loan = xz_codec_memory_loan_begin();
   esp_http_client_handle_t client = esp_http_client_init(&cfg);
   ok = false;
   if (client) {
@@ -384,6 +386,7 @@ bool xz_theme_download(const atomic_bool *stop) {
     }
     esp_http_client_cleanup(client);
   }
+  if (loan && !xz_codec_memory_loan_end()) ok = false;
   free(url);
   if (ok) {
     theme_error = "主题加载失败\n图片建议128×128以内";

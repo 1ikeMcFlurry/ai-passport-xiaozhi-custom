@@ -5,6 +5,67 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef union { max_align_t alignment; size_t size; } alloc_header_t;
+static size_t json_calls, json_live, json_peak, deny_call;
+static void *measure_alloc(size_t bytes) {
+  if (++json_calls == deny_call) return NULL;
+  alloc_header_t *header = malloc(sizeof *header + bytes);
+  assert(header);
+  header->size = bytes;
+  json_live += bytes;
+  if (json_peak < json_live) json_peak = json_live;
+  return header + 1;
+}
+static void measure_free(void *p) {
+  if (!p) return;
+  alloc_header_t *header = (alloc_header_t *)p - 1;
+  assert(json_live >= header->size);
+  json_live -= header->size;
+  free(header);
+}
+static void catalog_pressure(bool with_user_tools) {
+  cJSON *request = cJSON_Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+  assert(request);
+  assert(cJSON_AddBoolToObject(cJSON_GetObjectItem(request, "params"), "withUserTools", with_user_tools));
+  deny_call = json_calls = json_live = json_peak = 0;
+  cJSON_Hooks hooks = {.malloc_fn = measure_alloc, .free_fn = measure_free};
+  cJSON_InitHooks(&hooks);
+  char *wire = xz_mcp_reply(request, "demo", &(xz_config_t){0}, &(xz_mcp_device_t){0});
+  assert(wire);
+  assert(strstr(wire, "self.stock.get_quote"));
+  size_t steps = json_calls;
+  printf("%s tool catalogue: %zu allocations, %zu peak requested bytes, %zu wire bytes\n",
+         with_user_tools ? "Full" : "Voice", steps, json_peak, strlen(wire));
+  cJSON_free(wire);
+  assert(!json_live);
+  for (deny_call = 1; deny_call <= steps; ++deny_call) {
+    json_calls = 0;
+    wire = xz_mcp_reply(request, "demo", &(xz_config_t){0}, &(xz_mcp_device_t){0});
+    cJSON_free(wire);
+    assert(!json_live);
+  }
+  cJSON_InitHooks(NULL);
+  cJSON_Delete(request);
+}
+#ifdef TEST_STATION_ALLOC
+static unsigned directory_live, directory_peak;
+static size_t largest_row;
+static int fail_station_after = -1;
+void *station_malloc(size_t n) {
+  if (fail_station_after == 0) return NULL;
+  if (fail_station_after > 0) --fail_station_after;
+  void *p = malloc(n);
+  assert(p);
+  if (n > largest_row) largest_row = n;
+  if (++directory_live > directory_peak) directory_peak = directory_live;
+  return p;
+}
+void station_free(void *p) {
+  if (p) { assert(directory_live); --directory_live; }
+  free(p);
+}
+#endif
 static const char *geo =
     "{\"results\":[{\"name\":\"深圳\",\"admin1\":\"广东\",\"country\":\"中国\",\"population\":"
     "1000000,\"latitude\":22.5,\"longitude\":114},{\"name\":\"深圳\",\"admin1\":\"福建\","
@@ -25,6 +86,10 @@ static const char *radio =
     "{\"name\":\"unsupported\",\"url_resolved\":\"https://radio.example.org/"
     "a.m3u8\",\"codec\":\"MP3\",\"hls\":1,\"lastcheckok\":1}]";
 static unsigned geos, forecasts, dirs, saves;
+static const char *securities, *quotation;
+static unsigned quote_requests;
+static bool cancel_quote;
+bool xz_online_cancelled(void) { return cancel_quote; }
 static uint64_t now = 100;
 static bool offline, broken, save_ok = true;
 static xz_city_t home;
@@ -42,7 +107,12 @@ bool xz_home_save(const xz_city_t *v) {
 uint64_t xz_online_seconds(void) { return now; }
 bool xz_http_visit(const char *url, xz_body_fn receive, void *ctx) {
   const char *body;
-  if (strstr(url, "/v1/search?")) {
+  if (strstr(url, "https://searchapi.eastmoney.com/")) {
+    body = securities;
+  } else if (strstr(url, "https://push2.eastmoney.com/")) {
+    ++quote_requests;
+    body = quotation;
+  } else if (strstr(url, "/v1/search?")) {
     geos++;
     body = geo;
   } else if (strstr(url, "/v1/forecast?")) {
@@ -63,6 +133,7 @@ bool xz_http_visit(const char *url, xz_body_fn receive, void *ctx) {
   return true;
 }
 static bool adapter(const char *tool, const cJSON *args, char *out, size_t size) {
+  if (!strcmp(tool, "self.stock.get_quote")) return xz_stock_query(args, out, size);
   return !strcmp(tool, "self.weather.get_forecast")
              ? xz_weather_query(args, out, size)
              : xz_radio_query(args, !strcmp(tool, "self.radio.play_station"), out, size);
@@ -92,6 +163,56 @@ static const char *ask(const char *tool, const char *args, bool error) {
 #define W(args, err) ask("weather.get_forecast", args, err)
 #define L(args, err) ask("radio.list_stations", args, err)
 #define P(args, err) ask("radio.play_station", args, err)
+#define Q(args, err) ask("stock.get_quote", args, err)
+static void stock_cases(void) {
+  const char *bank = "{\"security\":\"000001\",\"market\":\"SZ\"}";
+  securities = "{\"QuotationCodeTable\":{\"Status\":0,\"Data\":["
+               "{\"Code\":\"000001\",\"Name\":\"平安银行\",\"QuoteID\":\"0.000001\",\"SecurityTypeName\":\"深A\"},"
+               "{\"Code\":\"000001\",\"Name\":\"上证指数\",\"QuoteID\":\"1.000001\",\"SecurityTypeName\":\"指数\"}]}}";
+  const char *good = "{\"rc\":0,\"data\":{\"f57\":\"000001\",\"f58\":\"平安银行\",\"f107\":0,"
+                     "\"f43\":12.30,\"f59\":2,\"f86\":1795505679,\"f170\":-0.32}}";
+  quotation = good;
+  uint64_t saved_now = now;
+  now = 1795505700;
+  assert(strstr(Q("{\"security\":\"000001\"}", false), "确认") && strstr(answer, "平安银行") &&
+         strstr(answer, "上证指数") && !quote_requests);
+  assert(strstr(Q(bank, false), "12.30 人民币元") && strstr(answer, "2026-11-24 15:34") &&
+         strstr(answer, "东方财富") && strstr(answer, "-0.32%"));
+  now += 3 * 86400;
+  assert(strstr(Q(bank, false), "历史报价"));
+  now = 1795000000;
+  assert(strstr(Q(bank, true), "未取得") && !strstr(answer,"12.30"));
+  now = 1795505700;
+  assert(strstr(Q("{\"security\":\"000001\",\"market\":\"SH\"}", true), "未取得"));
+  quotation = "{\"rc\":0,\"data\":{\"f57\":\"000001\",\"f58\":\"平安银行\",\"f107\":0,\"f43\":\"-\",\"f59\":2,\"f86\":1795505679}}";
+  assert(strstr(Q(bank, true), "未取得"));
+  quotation = "{\"rc\":0,\"data\":{\"f57\":\"000001\",\"f58\":\"平安银行\",\"f107\":0,\"f43\":12.30,\"f59\":2}}";
+  assert(strstr(Q(bank, true), "未取得"));
+  quotation = good;
+  cancel_quote = true;
+  unsigned before = quote_requests;
+  assert(strstr(Q(bank, true), "未取得") && before == quote_requests);
+  cancel_quote = false;
+  offline = true;
+  assert(strstr(Q(bank, true), "未取得") && before == quote_requests);
+  offline = false;
+  securities = "{\"QuotationCodeTable\":{\"Status\":0,\"Data\":null}}";
+  assert(strstr(Q("{\"security\":\"不存在\"}", false), "没有找到") && before == quote_requests);
+  assert(strstr(Q("{\"security\":\"大盘\"}", false), "哪个指数") && before == quote_requests);
+  securities = "{\"QuotationCodeTable\":{\"Status\":0,\"Data\":["
+               "{\"Code\":\"80700\",\"Name\":\"腾讯控股-R\",\"QuoteID\":\"116.80700\",\"SecurityTypeName\":\"港股\"}]}}";
+  quotation = "{\"rc\":0,\"data\":{\"f57\":\"80700\",\"f58\":\"腾讯控股-R\",\"f107\":116,\"f43\":300.5,"
+              "\"f59\":3,\"f86\":1795505679,\"f172\":\"CNY\"}}";
+  const char *hk = "{\"security\":\"80700\",\"market\":\"HK\"}";
+  assert(strstr(Q(hk,false),"300.500 人民币元") && !strstr(answer,"涨跌幅"));
+  for (int i=0;i<30;i++) {
+    assert(strstr(Q(hk,false),"人民币元"));
+    assert(strstr(P("{\"station\":\"深圳音乐广播\"}",false),"飞扬"));
+    xz_radio_unqueue();
+  }
+  now = saved_now;
+  puts("MCP quote lookup, market disambiguation, timestamp, currency, bad feed, cancellation and 30 mixed rounds PASS");
+}
 static char *fixture(const char *folder, const char *name) {
   char file[1024];
   snprintf(file, sizeof file, "%s/%s.json", folder, name);
@@ -106,6 +227,9 @@ static char *fixture(const char *folder, const char *name) {
   return out;
 }
 int main(int argc, char **argv) {
+  catalog_pressure(false);
+  catalog_pressure(true);
+  stock_cases();
   assert(strstr(W("{}", false), "所在的城市") && !geos && !forecasts);
   assert(strstr(W("{\"city\":\"深圳市\"}", false), "多云") && strstr(answer, "51%") && saves == 1 &&
          geos == 1);
@@ -148,6 +272,19 @@ int main(int argc, char **argv) {
          strstr(xz_radio_select(0)->url, "/jt.mp3"));
   xz_radio_unqueue();
   assert(strstr(L("{\"next_page\":true}", false), "最后一页") && !xz_radio_queued());
+#ifdef TEST_STATION_ALLOC
+  assert(directory_live == 2);
+  for (unsigned cycle = 0; cycle < 100; ++cycle) {
+    fail_station_after = 1;
+    assert(strstr(L("{\"city\":\"杭州\"}", true), "暂时") && directory_live == 0);
+    fail_station_after = -1;
+    assert(strstr(L("{\"city\":\"杭州\"}", false), "西湖") && directory_live == 2);
+    assert(strstr(P("{\"number\":2}", false), "交通") && strstr(xz_radio_select(0)->url, "/jt.mp3"));
+    assert(strstr(L("{\"city\":\"深圳\"}", false), "飞扬") && directory_live == 0);
+  }
+  assert(directory_peak == 2 && largest_row < 150);
+  puts("100 directory OOM, retry, selection and preset replacements: zero retained rows PASS");
+#endif
   radio = "[]";
   assert(strstr(L("{\"city\":\"无此城市\"}", false), "没有找到") && !xz_radio_queued());
   offline = true;

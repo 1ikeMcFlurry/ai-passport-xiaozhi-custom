@@ -82,16 +82,20 @@ static void controls(void) {
     bool user = i % 2;
     m = rpc("tools/list", user ? "{\"withUserTools\":true}" : "{}");
     cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(m, "result"), "tools");
-    assert(cJSON_GetArraySize(tools) == (user ? 11 : 7));
-    bool saw = false;
+    assert(cJSON_GetArraySize(tools) == (user ? 12 : 8));
+    bool saw = false, quote = false;
     for (int j = 0; j < cJSON_GetArraySize(tools); j++) {
       cJSON *t = cJSON_GetArrayItem(tools, j);
+      assert(cJSON_IsString(cJSON_GetObjectItem(t, "description")));
+      assert(cJSON_IsObject(cJSON_GetObjectItem(t, "inputSchema")));
+      if (!strcmp(cJSON_GetObjectItem(t, "name")->valuestring, "self.stock.get_quote"))
+        quote = true;
       if (!strcmp(cJSON_GetObjectItem(t, "name")->valuestring, "self.assets.set_download_url")) {
         saw = true;
         assert(cJSON_GetObjectItem(t, "annotations"));
       }
     }
-    assert(saw == user);
+    assert(saw == user && quote);
     cJSON_Delete(m);
   }
   call("self.get_device_status", "{}", false, "\"volume\":95");

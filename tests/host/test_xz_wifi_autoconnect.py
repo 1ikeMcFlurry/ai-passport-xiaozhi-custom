@@ -9,6 +9,7 @@ FAKES = r'''
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+static void xz_update_dns_warm(void) {}
 typedef int nvs_handle_t;
 typedef struct { struct {unsigned char ssid[32],password[64];int scan_method,sort_method,failure_retry_cnt;unsigned char channel;} sta;} wifi_config_t;
 typedef struct {unsigned char ssid[33]; int8_t rssi;unsigned char primary,authmode;} wifi_ap_record_t;
@@ -46,6 +47,7 @@ typedef struct {uint8_t aid;uint16_t reason;} wifi_event_ap_stadisconnected_t;
 #define XZ_WIFI 1
 #define pdMS_TO_TICKS(x) (x)
 static atomic_bool got_ip,connect_failed,wifi_connecting,disconnect_waiting,disconnect_received,wifi_attempt_issued,stop;
+static atomic_uint portal_clients;
 static atomic_uint disconnect_events;
 static atomic_int failure_reason;
 static atomic_int portal_scan_done;
@@ -58,6 +60,7 @@ static wifi_config_t active,legacy,driver_saved;
 static wifi_ap_record_t recent_ap;
 static uint8_t disk[XZ_WIFI_PROFILES_BLOB_SIZE],staged[XZ_WIFI_PROFILES_BLOB_SIZE]; static size_t disk_size;
 static char tried[16];
+static char only_available;
 static void wifi_event(void *,esp_event_base_t,int32_t,void *);
 static int nvs_open(const char *name,int mode,nvs_handle_t *h){(void)name;(void)mode;*h=1;return namespace_missing?1:0;}
 static void nvs_close(nvs_handle_t h){(void)h;}
@@ -81,7 +84,7 @@ static int esp_wifi_connect(void){
  assert(!disconnect_waiting&&!driver_active);assert(active.sta.scan_method==WIFI_FAST_SCAN);
  tried[attempts++]=active.sta.ssid[0];connected_at=now;driver_active=true;
  if(scenario==1&&active.sta.ssid[0]=='B'){wifi_event_sta_disconnected_t e={.reason=WIFI_REASON_AUTH_FAIL};driver_active=false;wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&e);}
- if(scenario==8){wifi_event_sta_disconnected_t e={.reason=WIFI_REASON_NO_AP_FOUND,.ssid_len=1};e.ssid[0]=active.sta.ssid[0];driver_active=false;wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&e);}
+ if(scenario==8 || (scenario==36 && active.sta.ssid[0]!=only_available)){wifi_event_sta_disconnected_t e={.reason=WIFI_REASON_NO_AP_FOUND,.ssid_len=1};e.ssid[0]=active.sta.ssid[0];driver_active=false;wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&e);}
  return 0;
 }
 static void vTaskDelay(unsigned ms){
@@ -89,7 +92,7 @@ static void vTaskDelay(unsigned ms){
  if(async_scan_at&&now>=async_scan_at){async_scan_at=0;wifi_event_sta_scan_done_t e={0};wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_SCAN_DONE,&e);}
  if(disconnect_at&&now>=disconnect_at){disconnect_at=0;wifi_event_sta_disconnected_t e={.reason=WIFI_REASON_AUTH_FAIL};wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&e);}
  if(second_disconnect_at&&now>=second_disconnect_at){second_disconnect_at=0;wifi_event_sta_disconnected_t e={.reason=3};wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&e);}
- if(driver_active&&((scenario==0||scenario==7)||(scenario==1&&active.sta.ssid[0]=='A')||(scenario==5&&now-connected_at>=5000)||(scenario==6&&active.sta.ssid[0]=='A')))
+ if(driver_active&&((scenario==0||scenario==7)||(scenario==1&&active.sta.ssid[0]=='A')||((scenario==5||scenario==36)&&now-connected_at>=5000)||(scenario==6&&active.sta.ssid[0]=='A')))
    wifi_event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,NULL);
  if(scenario==4&&driver_active)stop=true;
 }
@@ -130,8 +133,8 @@ int main(void){
  assert(auto_wifi(&p,&stop,status,&cfg)&&active.sta.channel==0);
  reset(1);assert(auto_wifi(&p,&stop,status,&cfg));assert(attempts==2&&tried[0]=='B'&&tried[1]=='A');assert(scans==1);
  for(char c='C';c<='E';c++)assert(xz_wifi_profiles_remember(&p,(uint8_t *)&c,1,"12345678"));
- reset(2);assert(!auto_wifi(&p,&stop,status,&cfg));assert(now==20000&&attempts==2&&!wifi_connecting&&!cfg.sta.ssid[0]);
- reset(3);assert(!auto_wifi(&p,&stop,status,&cfg));assert(now==20000&&attempts==2&&scans==1); // Empty scans still attempt saved profiles.
+ reset(2);assert(!auto_wifi(&p,&stop,status,&cfg));assert(now<60000&&attempts==5&&!wifi_connecting&&!cfg.sta.ssid[0]);
+ reset(3);assert(!auto_wifi(&p,&stop,status,&cfg));assert(now<60000&&attempts==5&&scans==1); // Even an empty scan must try every stored profile.
  reset(4);assert(!auto_wifi(&p,&stop,status,&cfg));assert(now==50&&attempts==1&&!wifi_connecting);
  memset(&p,0,sizeof p);assert(xz_wifi_profiles_remember(&p,(uint8_t *)"A",1,"12345678"));assert(xz_wifi_profiles_remember(&p,(uint8_t *)"B",1,"12345678"));
  reset(6);scan_fail=true;assert(auto_wifi(&p,&stop,status,&cfg));assert(attempts==2&&tried[0]=='B'&&tried[1]=='A'&&now<20000); // Failed scan does not erase fallback.
@@ -144,7 +147,7 @@ int main(void){
  wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&same);assert(got_ip&&!connect_failed); // Current association wins over queued same-SSID event.
  got_ip=false;active.sta.ssid[0]=0;wifi_event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,NULL);assert(!got_ip); // Late IP cannot succeed on a mismatched/unconfigured association.
  reset(0);failure_reason=WIFI_REASON_AUTH_FAIL;connect_failed=true;assert(wifi_failure()==PORTAL_AUTH);failure_reason=WIFI_REASON_NO_AP_FOUND;assert(wifi_failure()==PORTAL_NOT_FOUND);failure_reason=0;connect_failed=false;assert(wifi_failure()==PORTAL_TIMEOUT);
- puts("wifi adapter: migration/COW, no-scan preferred, fallback, async disconnect, 20s cap, empty/failed scans and cancel PASS");
+ puts("wifi adapter: migration/COW, no-scan preferred, all five fallbacks, bounded attempts, empty/failed scans and cancel PASS");
 }
 '''
 
@@ -161,36 +164,97 @@ def run_case(case, fakes=FAKES):
 
 class AutoConnectTest(unittest.TestCase):
  def test_real_adapter(self):run_case(CASES)
- def test_import_recovery_wifi_without_modifying_recovery(self):
+ def test_move_between_five_stored_networks_with_unavailable_scan(self):
+  run_case(r'''
+int main(void){
+  (void)wifi_failure;
+  xz_wifi_profiles_t profiles={0}; wifi_config_t cfg={0};
+  for(char id='A';id<='E';++id){
+    cfg.sta.ssid[0]=id;snprintf((char*)cfg.sta.password,64,"fixture-%c",id);
+    assert(save_wifi_profile(&profiles,&cfg));
+  }
+  for(char id='A';id<='E';++id){
+    memset(&profiles,0,sizeof profiles);load_wifi_profiles(&profiles);assert(profiles.count==5);
+    reset(36);only_available=id;scan_fail=true;
+    assert(auto_wifi(&profiles,&stop,status,&cfg) && attempts==5 && cfg.sta.ssid[0]==id);
+    char expected[16];snprintf(expected,sizeof expected,"fixture-%c",id);
+    assert(!strcmp((char*)cfg.sta.password,expected) && now<30000);
+    assert(save_wifi_profile(&profiles,&cfg));
+  }
+  puts("Five cold starts, each with only the fifth hidden network reachable and five-second DHCP PASS");
+}
+''')
+ def test_installer_wifi_roundtrip_and_interrupted_updates(self):
   recovery = r'''
 #define PASSPORT_MINIAPP 1
-static int opens, step;
-static const char *r_ssid="TestRecovery", *r_password="test-only-1234";
+#define ESP_ERR_NVS_NOT_FOUND 2
+typedef int esp_err_t;
+static char r_ssid[33], r_password[65];
+static bool ssid_present, password_present;
+static int opens, step, writes, fail_at, checkpoints;
 static int nvs_flash_init_partition(const char *part){assert(!strcmp(part,"netcfg"));opens++;return step==1;}
 static int nvs_open_from_partition(const char *p,const char *ns,int mode,nvs_handle_t *h){
- assert(!strcmp(p,"netcfg")&&!strcmp(ns,"wifi")&&mode==NVS_READONLY);*h=2;return step==2;
+ assert(!strcmp(p,"netcfg")&&!strcmp(ns,"wifi")&&(mode==NVS_READONLY||mode==NVS_READWRITE));*h=2;return step==2;
 }
 static int nvs_get_str(nvs_handle_t h,const char *key,char *out,size_t *len){
- assert(h==2);bool is_ssid=!strcmp(key,"ssid");assert(is_ssid||!strcmp(key,"password"));
- const char *s=is_ssid?r_ssid:r_password;size_t n=strlen(s)+1;
- if(n>*len||step==(is_ssid?3:4))return 1;memcpy(out,s,n);*len=n;return 0;
+ assert(h==2);bool ssid=!strcmp(key,"ssid");assert(ssid||!strcmp(key,"password"));
+ if(step==(ssid?3:4))return 1;
+ if(!(ssid?ssid_present:password_present))return ESP_ERR_NVS_NOT_FOUND;
+ const char *s=ssid?r_ssid:r_password;size_t n=strlen(s)+1;
+ assert(n<=*len);memcpy(out,s,n);*len=n;return 0;
+}
+static int nvs_erase_key(nvs_handle_t h,const char *key){
+ assert(h==2&&!strcmp(key,"ssid"));if(++checkpoints==fail_at)return 1;
+ ssid_present=false;writes++;return ESP_OK;
+}
+static int nvs_set_str(nvs_handle_t h,const char *key,const char *value){
+ assert(h==2);if(++checkpoints==fail_at)return 1;
+ if(!strcmp(key,"ssid")){assert(strlen(value)<sizeof r_ssid);strcpy(r_ssid,value);ssid_present=true;}
+ else{assert(!strcmp(key,"password")&&strlen(value)<sizeof r_password);strcpy(r_password,value);password_present=true;}
+ writes++;return ESP_OK;
+}
+static int nvs_commit_any(nvs_handle_t h){return h==2?(++checkpoints==fail_at):nvs_commit(h);}
+#define nvs_commit nvs_commit_any
+static void seed_installer(const char *ssid,const char *pass){
+ strcpy(r_ssid,ssid);strcpy(r_password,pass);ssid_present=password_present=true;
+ writes=checkpoints=0;step=fail_at=0;
 }
 '''
   run_case(r'''
 int main(void){
  (void)auto_wifi;(void)reset;(void)status;(void)wifi_failure;
  xz_wifi_profiles_t p;wifi_config_t cfg={0};
- for(step=1;step<=4;step++){load_wifi_profiles(&p);assert(p.count==0);}
+ seed_installer("TestRecovery","test-only-1234");
+ for(step=1;step<=4;step++){load_wifi_profiles(&p);assert(!p.count&&!writes);}
  step=0;load_wifi_profiles(&p);
  assert(p.count==1&&p.items[0].ssid_len==strlen(r_ssid)&&!memcmp(p.items[0].ssid,r_ssid,p.items[0].ssid_len)&&!strcmp(p.items[0].password,r_password));
  assert(!sets&&!commits);
  memcpy(driver_saved.sta.ssid,"Saved",5);memcpy(driver_saved.sta.password,"12345678",8);
  int before=opens;load_wifi_profiles(&p);assert(opens==before&&p.count==1&&p.items[0].ssid_len==5);
- memcpy(cfg.sta.ssid,"Local",5);memcpy(cfg.sta.password,"87654321",8);assert(save_wifi_profile(&p,&cfg));
- load_wifi_profiles(&p);assert(opens==before&&!memcmp(p.items[0].ssid,"Local",5)&&sets==1&&commits==1);
- memset(&driver_saved,0,sizeof driver_saved);disk_size=0;r_ssid="";load_wifi_profiles(&p);assert(!p.count);
- r_ssid="Open";r_password="";load_wifi_profiles(&p);assert(p.count==1&&!p.items[0].password[0]);
- puts("Recovery read-only Wi-Fi import: open/protected networks, failed reads, existing preferences and no unsolicited writes passed");
+ memcpy(cfg.sta.ssid,"Local",5);memcpy(cfg.sta.password,"87654321",8);
+ for(int interruption=1;interruption<=6;++interruption){
+   seed_installer("Old","old-pass");fail_at=interruption;assert(save_wifi_profile(&p,&cfg));
+   assert(!ssid_present||(!strcmp(r_ssid,"Old")&&!strcmp(r_password,"old-pass"))||
+          (!strcmp(r_ssid,"Local")&&!strcmp(r_password,"87654321")));
+   fail_at=0;assert(save_wifi_profile(&p,&cfg));
+   assert(ssid_present&&password_present&&!strcmp(r_ssid,"Local")&&!strcmp(r_password,"87654321"));
+ }
+ int saved_writes=writes, saved_checks=checkpoints;
+ assert(save_wifi_profile(&p,&cfg)&&writes==saved_writes&&checkpoints==saved_checks);
+ assert(sets==1&&commits==1);
+ /* A .33 persisted profile is trusted even when the .34 installer opens before DHCP. */
+ ssid_present=password_present=false;writes=0;load_wifi_profiles(&p);
+ assert(ssid_present&&password_present&&writes==2&&!strcmp(r_ssid,"Local")&&!strcmp(r_password,"87654321"));
+ load_wifi_profiles(&p);assert(writes==2);
+ seed_installer("Other","other-pass");load_wifi_profiles(&p);assert(!writes&&!strcmp(r_ssid,"Other"));
+ memset(cfg.sta.ssid,'W',sizeof cfg.sta.ssid);memset(cfg.sta.password,0,sizeof cfg.sta.password);
+ assert(save_wifi_profile(&p,&cfg)&&strlen(r_ssid)==32&&!r_password[0]);
+ memset(&driver_saved,0,sizeof driver_saved);disk_size=0;load_wifi_profiles(&p);
+ assert(p.count==1&&p.items[0].ssid_len==32&&!p.items[0].password[0]);
+ memset(cfg.sta.password,'p',63);assert(save_wifi_profile(&p,&cfg)&&strlen(r_password)==63);
+ seed_installer("Keep","keep-pass");step=3;assert(save_wifi_profile(&p,&cfg)&&!writes);
+ step=0;commit_fail=true;cfg.sta.ssid[0]='X';assert(!save_wifi_profile(&p,&cfg)&&!writes);
+ puts("Installer Wi-Fi: verified networks only, read-only fallback, no repeat writes, switch, open, maximum lengths, six interruption points and retry passed");
 }
 ''',FAKES+recovery)
  def test_manual_hidden_name_is_used_exactly_after_restart(self):

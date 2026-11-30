@@ -95,6 +95,8 @@ static bool visit(const char *url, xz_body_fn receive, void *ctx) {
       return false;
     memcpy(base, current, origin);
     base[origin] = 0;
+    bool quote_api = !strcmp(base, "https://searchapi.eastmoney.com") ||
+                     !strcmp(base, "https://push2.eastmoney.com");
     if (!public_dns(base))
       return false;
     header_t h = {0};
@@ -124,7 +126,7 @@ static bool visit(const char *url, xz_body_fn receive, void *ctx) {
     if (!xz_online_cancelled() && esp_http_client_open(client, 0) == ESP_OK &&
         esp_http_client_fetch_headers(client) >= 0) {
       int status = esp_http_client_get_status_code(client);
-      if (status >= 300 && status < 400 && h.location[0]) {
+      if (!quote_api && status >= 300 && status < 400 && h.location[0]) {
         if (h.location[0] == '/' && h.location[1] != '/') {
           snprintf(current, sizeof current, "%s%s", base, h.location);
           redirect = true;
@@ -135,7 +137,7 @@ static bool visit(const char *url, xz_body_fn receive, void *ctx) {
       } else if (status == 200 && !h.icy) {
         char chunk[1024];
         int64_t progress = esp_timer_get_time(), start = progress;
-        bool api = strstr(base, "open-meteo.com") || strstr(base, ".api.radio-browser.info");
+        bool api = quote_api || strstr(base, "open-meteo.com") || strstr(base, ".api.radio-browser.info");
         // Radio has an independent audio consumer and a compressed jitter
         // buffer. Bound a stalled socket read so the down key stays responsive.
         if (!api) esp_http_client_set_timeout_ms(client, 300);

@@ -50,6 +50,7 @@ static unsigned echo_reads,echo_begins,idle_yields;
 static atomic_uint avatar;
 static uint64_t now;
 static unsigned starts,stops,aborts,captured,played,stt_seen,enc_closes,dec_closes,owned,scenario;
+static unsigned stop_on_listen=4;
 static bool enc_live,dec_live,queue_ready,audio_delivered;
 static unsigned message_cursor, udp_polls;
 static bool duplicate_delivered,echo_live,fake_trigger,text_message;
@@ -74,22 +75,32 @@ static unsigned uxTaskGetStackHighWaterMark(void *p){(void)p;return 4508;}
 static void vTaskDelay(unsigned n){now+=n;if(n==1)idle_yields++;}
 static bool acquire(void *u){(void)u;assert(!owned);if(scenario==1)return false;owned=1;if(scenario==4)cancel=true;return true;}
 static void release(void *u){(void)u;assert(owned);owned=0;pending_reference=0;}
-static struct {void *audio,*user;bool(*acquire_audio)(void*);void(*release_audio)(void*);} config={(void*)1,NULL,acquire,release};
+#include "xz_playback_level.h"
+static unsigned fixture_volume(void *user){(void)user;return 100;}
+static struct {void *audio,*user;bool(*acquire_audio)(void*);void(*release_audio)(void*);unsigned(*get_volume)(void*);} config={(void*)1,NULL,acquire,release,fixture_volume};
 static bool encoder_open(void **p){assert(!enc_live&&!dec_live);if(scenario==2)return false;enc_live=true;*p=(void*)1;return true;}
 static void esp_opus_enc_close(void *p){assert(p==(void*)1&&enc_live&&!dec_live);enc_live=false;enc_closes++;}
 static bool decoder_open(int rate,void **p){assert(rate==24000&&!dec_live&&!enc_live);dec_live=true;*p=(void*)2;return true;}
 static void esp_opus_dec_close(void *p){assert(p==(void*)2&&dec_live&&!enc_live);dec_live=false;dec_closes++;}
 static int hal_audio_set_sample_rate(void *a,int hz,int b,int ch){assert(a&&owned&&hz==24000&&b==16&&ch==1);return 0;}
 static int hal_audio_set_out_mute(void *a,bool mute){assert(a);(void)mute;return 0;}
-static int hal_audio_read(void *a,void *pcm,size_t n,size_t *got){assert(a&&owned&&enc_live&&!dec_live&&n==1920);memset(pcm,0,n);*got=n;now+=60;captured++;if(starts==4)cancel=true;return 0;}
-static int hal_audio_write(void *a,void *pcm,size_t n,size_t *w){(void)pcm;assert(a&&owned&&dec_live&&!enc_live&&n==HAL_AUDIO_DUPLEX_FRAMES*2);*w=0;if(scenario==17&&pending_reference+n/2>840)return -7;*w=n;written_bytes+=n;pending_reference+=n/2;if(scenario==20&&!aborts)requested_interrupt=true;if(scenario==22&&written_bytes==240)now+=36000;return 0;}
+static int hal_audio_read(void *a,void *pcm,size_t n,size_t *got){assert(a&&owned&&enc_live&&!dec_live&&n==1920);memset(pcm,0,n);*got=n;now+=60;captured++;if(starts==stop_on_listen)cancel=true;return 0;}
+static bool louder_reply;
+static int hal_audio_write(void *a,void *pcm,size_t n,size_t *w){
+ const int16_t *v=pcm;
+ for(size_t j=0;j<n/2;j++){
+     int amplitude=abs(v[j]);
+     assert(amplitude>=1500&&amplitude<=3000);
+     if(amplitude>1600)louder_reply=true;
+ }
+assert(a&&owned&&dec_live&&!enc_live&&n==HAL_AUDIO_DUPLEX_FRAMES*2);*w=0;if(scenario==17&&pending_reference+n/2>840)return -7;*w=n;written_bytes+=n;pending_reference+=n/2;if(scenario==20&&!aborts)requested_interrupt=true;if(scenario==22&&written_bytes==240)now+=36000;return 0;}
 typedef struct {uint8_t *buffer;unsigned len;} esp_audio_enc_in_frame_t;
 typedef struct {uint8_t *buffer;unsigned len,encoded_bytes;} esp_audio_enc_out_frame_t;
 typedef struct {uint8_t *buffer;unsigned len;} esp_audio_dec_in_raw_t;
 typedef struct {uint8_t *buffer;unsigned len,decoded_size;} esp_audio_dec_out_frame_t;
 typedef struct {int unused;} esp_audio_dec_info_t;
 static int esp_opus_enc_process(void *p,esp_audio_enc_in_frame_t *i,esp_audio_enc_out_frame_t *o){assert(p&&enc_live&&!dec_live&&i->len==1920);if(fake_trigger&&preroll_frames<5){int16_t *v=(int16_t*)i->buffer;for(unsigned k=0;k<960;k++)assert(v[k]==(int16_t)(preroll_frames*480+k/2));preroll_frames++;if(scenario==16&&preroll_frames==3)return -1;}o->encoded_bytes=2;return 0;}
-static int esp_opus_dec_decode(void *p,esp_audio_dec_in_raw_t *i,esp_audio_dec_out_frame_t *o,esp_audio_dec_info_t *x){(void)i;(void)x;assert(p&&dec_live&&!enc_live);o->decoded_size=scenario==18?2878:2880;played++;return 0;}
+static int esp_opus_dec_decode(void *p,esp_audio_dec_in_raw_t *i,esp_audio_dec_out_frame_t *o,esp_audio_dec_info_t *x){(void)i;(void)x;assert(p&&dec_live&&!enc_live);o->decoded_size=scenario==18?2878:2880;for(int j=0;j<1440;j++)((int16_t*)o->buffer)[j]=j%2?-1500:1500;played++;return 0;}
 typedef struct {int udp,rate;uint32_t rx_sequence;char session[128];atomic_bool failed;atomic_int error;} channel_t;
 typedef struct {char data[];} invalid_dummy_t;
 typedef struct {unsigned total;char data[];} channel_message_t;
@@ -185,6 +196,15 @@ int main(void){
   else {assert(last_end==SESSION_AUDIO_LOST&&played==0&&starts==1);if(scenario==24)assert(now>=1500&&now<2000);if(scenario==25)assert(now>=10000&&now<10500);}
  }
  puts("Voiced text with zero audio renews transport, genuinely empty replies relisten, late UDP grace and terminal recv errors PASS");
+ scenario=28;stop_on_listen=101;natural_interrupt=true;cancel=requested_talk=requested_interrupt=requested_end=false;
+ queue_ready=audio_delivered=duplicate_delivered=echo_live=fake_trigger=text_message=false;
+ starts=stops=aborts=captured=played=enc_closes=dec_closes=message_cursor=udp_polls=written_bytes=0;
+ run_loop();
+ assert(cancel&&starts==101&&played==100&&written_bytes==288000&&natural_interrupt);
+ assert(enc_closes==101&&dec_closes==100&&!owned&&!enc_live&&!dec_live&&!echo_live);
+ assert(strstr(last_reason,"按键打断"));
+ assert(louder_reply);
+ puts("100 conversational audio replies without optional echo workspace; automatic relisten, user hint and complete release PASS");
  puts("natural abort/pre-roll/relisten and failure cleanup; automatic turns, codec exclusion, cleanup, empty reply relisten, invalid UDP rejection, late audio and duplicate TTS start PASS");
 }
 '''
@@ -197,14 +217,14 @@ class AutoDialogTest(unittest.TestCase):
   command=function(s,'command').replace('bool ok = s && send_text(c, s);','bool ok = s && send_text(c, s);\n  if(ok&&!strcmp(type,"listen")&&state&&!strcmp(state,"start")){starts++;assert(!dec_live);}\n  if(ok&&!strcmp(type,"listen")&&state&&!strcmp(state,"stop"))stops++;\n  if(ok&&!strcmp(type,"abort"))aborts++;')
   protocol=(ROOT/'components/platform/xiaozhi/xz_protocol.c').read_text()
   code=BOUNDARY.replace('typedef struct {char data[];} invalid_dummy_t;\n','')+'\n#include "xz_protocol.h"\n'+command+function(s,'xiaozhi_talk')+function(s,'xiaozhi_interrupt')+function(s,'discard_reply_audio')+function(s,'send_preroll')+function(s,'reply_audio_missing')
-  setup='''static void run_loop(void){xz_quiet_t clock={0},*quiet=&clock;int outcome=SESSION_CLOSED;channel_t channel={.rate=24000},*c=&channel;void *encoder=NULL,*decoder=NULL;bool codec_memory_owned=true,audio_owned=false,echo_owned=false,ignore_aborted_tts=false,pending_preroll=false;xz_capture_t*capture=scenario>=19?NULL:(void*)1;uint32_t capture_peak_us=0,decode_peak_us=0;uint8_t packet[XZ_PACKET_MAX+16],*opus=packet+16;xz_voice_pcm_t storage={0},*audio_buffer=&storage;int16_t *pcm=storage.playback;unsigned saved_avatar=0;uint64_t last_action=0,listen_at=0,last_audio=0;unsigned missing_count=1,*missing_replies=&missing_count;bool tts_text=false,tts_stop=false,encoder_measured=false,decoder_measured=false;uint32_t tts_received=0,tts_valid=0,tts_written=0;working.phase=XZ_READY;'''
+  setup='''static void run_loop(void){xz_playback_level_t reply_level={0};xz_quiet_t clock={0},*quiet=&clock;int outcome=SESSION_CLOSED;channel_t channel={.rate=24000},*c=&channel;void *encoder=NULL,*decoder=NULL;bool codec_memory_owned=true,audio_owned=false,echo_owned=false,ignore_aborted_tts=false,pending_preroll=false;xz_capture_t*capture=scenario>=19?NULL:(void*)1;uint32_t capture_peak_us=0,decode_peak_us=0;uint8_t packet[XZ_PACKET_MAX+16],*opus=packet+16;xz_voice_pcm_t storage={0},*audio_buffer=&storage;int16_t *pcm=storage.playback;unsigned saved_avatar=0;uint64_t last_action=0,listen_at=0,last_audio=0;unsigned missing_count=1,*missing_replies=&missing_count;bool tts_text=false,tts_stop=false,encoder_measured=false,decoder_measured=false;uint32_t tts_received=0,tts_valid=0,tts_written=0;working.phase=XZ_READY;'''
   prefix=run[run.index('  last_action = ms(); // Provisioning'):run.index('  while (!atomic_load(&cancel) && !atomic_load(&c->failed))')]
   code=code.replace('#define pdMS_TO_TICKS(x) (x)', '#define pdMS_TO_TICKS(x) (x)\n#define ESP_LOGI(tag,...) record(__VA_ARGS__)')
   code+=setup+prefix+loop+cleanup+'last_end=outcome;}\n'+CASES
   idf=Path(os.environ.get('IDF_PATH',str(Path.home() / 'esp/esp-idf-v5.5.3')));json=idf/'components/json/cJSON'
   with tempfile.TemporaryDirectory() as d:
    c,exe=Path(d)/'auto.c',Path(d)/'auto';c.write_text(code)
-   subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Wno-unused-variable','-Wno-unused-function','-Werror','-fsanitize=undefined','-I',str(json),'-I',str(ROOT/'components/platform/xiaozhi'),str(c),str(ROOT/'components/platform/xiaozhi/xz_protocol.c'),str(json/'cJSON.c'),'-o',str(exe)],check=True)
+   subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Wno-unused-variable','-Wno-unused-function','-Werror','-fsanitize=undefined','-I',str(json),'-I',str(ROOT/'components/platform/xiaozhi'),str(c),str(ROOT/'components/platform/xiaozhi/xz_playback_level.c'),str(ROOT/'components/platform/xiaozhi/xz_protocol.c'),str(json/'cJSON.c'),'-o',str(exe)],check=True)
    subprocess.run([str(exe)],check=True,timeout=5)
 
 if __name__=='__main__':unittest.main()

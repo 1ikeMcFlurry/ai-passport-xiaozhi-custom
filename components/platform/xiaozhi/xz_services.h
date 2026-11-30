@@ -22,6 +22,9 @@ uint64_t xz_online_seconds(void);
 bool xz_online_cancelled(void);
 
 bool xz_weather_query(const cJSON *args, char *reply, size_t capacity);
+bool xz_stock_query(const cJSON *args, char *reply, size_t capacity);
+cJSON *xz_read_json(const char *url, size_t limit);
+void xz_weather_release_task_cache(void);
 bool xz_radio_query(const cJSON *args, bool play, char *reply, size_t capacity);
 bool xz_radio_queued(void);
 const xz_station_t *xz_radio_select(int step);

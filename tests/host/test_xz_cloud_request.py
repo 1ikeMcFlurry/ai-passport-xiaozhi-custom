@@ -29,6 +29,9 @@ typedef struct {const char *url;int method;void *crt_bundle_attach;unsigned time
  unsigned buffer_size,buffer_size_tx;bool disable_auto_redirect;} esp_http_client_config_t;
 typedef esp_http_client_config_t *esp_http_client_handle_t;
 static unsigned scenario,cleanups;static esp_http_client_config_t config;
+static bool tls_workspace;
+static bool xz_codec_memory_loan_begin(void){assert(!tls_workspace);tls_workspace=true;return true;}
+static bool xz_codec_memory_loan_end(void){assert(tls_workspace);tls_workspace=false;return true;}
 static char certificate_bundle;
 #define esp_crt_bundle_attach (&certificate_bundle)
 static void xz_identity(char mac[18],char uuid[37]){strcpy(mac,"00:00:00:00:00:00");strcpy(uuid,"00000000-0000-0000-0000-000000000000");}
@@ -41,6 +44,7 @@ static void esp_http_client_set_header(esp_http_client_handle_t h,const char *k,
 }
 static void esp_http_client_set_post_field(esp_http_client_handle_t h,const char *p,size_t n){(void)h;(void)p;(void)n;}
 static int esp_http_client_perform(esp_http_client_handle_t h){
+ assert(tls_workspace);
  if(scenario==1||scenario==5||scenario==6||scenario==7||scenario==8||scenario>=11)return ESP_FAIL;
  if(scenario==10)return ESP_ERR_NO_MEM;
  char *body=scenario==4?"broken":"{\"mqtt\":{}}";

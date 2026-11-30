@@ -19,8 +19,8 @@ BOUNDARY = r'''
 #define XZ_PACKET_MAX 1275
 #define pdMS_TO_TICKS(x) (x)
 #define ESP_LOGW(...) ((void)0)
-enum {XZ_THINK, XZ_SPEAK, XZ_LISTEN, XZ_READY, XZ_ERROR, XZ_OFF};
-static struct { int phase; unsigned emotion; char detail[160]; } working;
+enum {XZ_THINK, XZ_SPEAK, XZ_LISTEN, XZ_READY, XZ_ERROR, XZ_OFF, XZ_WAKING};
+static struct { int phase; unsigned emotion; char detail[160]; bool restart_required; } working;
 static const char *xz_arg_text(const cJSON *obj,const char *key){
  const cJSON *v=cJSON_GetObjectItemCaseSensitive(obj,key);return cJSON_IsString(v)?v->valuestring:"";
 }
@@ -29,7 +29,8 @@ static bool station_queued;
 static unsigned arena_begins,arena_ends;
 static bool xz_radio_queued(void){return station_queued;}
 static void codec_arena_metric(unsigned step){assert(step==6||step==7);}
-static void *xz_capture_create(void){return (void*)1;}
+static bool echo_out_of_memory;
+static void *xz_capture_create(void){return echo_out_of_memory ? NULL : (void*)1;}
 static unsigned mcp_seen;
 static void handle_mcp(void *c, const cJSON *j){(void)c;assert(j);mcp_seen++;}
 static int xz_emotion_index(const char *s){return !strcmp(s,"happy")?1:-1;}
@@ -121,6 +122,14 @@ int main(void) {
     reset();working.phase=XZ_LISTEN;audio_owned=true;encoder=(void*)1;codec_memory_owned=true;natural_interrupt=true;
     messages[count++]="{\"type\":\"mcp\",\"session_id\":\"current\",\"payload\":{\"method\":\"tools/call\",\"params\":{\"name\":\"self.weather.get_forecast\"}}}";
     dispatch();assert(working.phase==XZ_THINK&&!audio_owned&&!encoder&&capture==((void*)1)&&!arena_begins&&!arena_ends&&codec_memory_owned);
+    reset();working.phase=XZ_LISTEN;audio_owned=true;encoder=(void*)1;
+    messages[count++]="{\"type\":\"mcp\",\"payload\":{\"method\":\"tools/call\",\"params\":{\"name\":\"self.stock.get_quote\",\"arguments\":{\"security\":\"AAPL\"}}}}";
+    dispatch();assert(working.phase==XZ_THINK&&!audio_owned&&!encoder&&codec_memory_owned&&!station_queued);
+    reset();echo_out_of_memory=true;pending_preroll=true;
+    messages[count++]="{\"type\":\"mcp\",\"payload\":{\"method\":\"tools/call\",\"params\":{\"name\":\"self.radio.list_stations\"}}}";
+    messages[count++]="{\"type\":\"tts\",\"state\":\"start\"}";
+    dispatch();assert(working.phase==XZ_SPEAK&&!capture&&!pending_preroll&&udp_reads==1&&natural_interrupt);
+    echo_out_of_memory=false;
     reset();station_queued=true;messages[count++]="{\"type\":\"mcp\",\"payload\":{\"method\":\"tools/call\",\"params\":{\"name\":\"self.radio.play_station\"}}}";
     dispatch();assert(outcome==SESSION_RADIO&&!capture&&codec_memory_owned&&!arena_ends&&!arena_begins);
     station_queued=false;natural_interrupt=false;
@@ -130,10 +139,19 @@ int main(void) {
     reset();messages[count++]="{";dispatch();assert(working.phase==XZ_ERROR && !udp_reads);
     assert(!strcmp(xz_display_text("self.weather.get_forecast({\"city\":\"北京\"})"),"正在查询天气"));
     assert(!strcmp(xz_display_text("{\"city\":\"深圳\"}"),"正在查询天气"));
+    assert(!strcmp(xz_display_text("self.stock.get_quote({\"security\":\"AAPL\"})"),"正在查询行情"));
+    assert(!strcmp(xz_display_text("{\"security\":\"上证指数\"}"),"正在查询行情"));
     assert(!strcmp(xz_display_text("<tool_call>self.radio.play_station</tool_call>"),"正在查找电台"));
     assert(!strcmp(xz_display_text("深圳今天晴，二十度。"),"深圳今天晴，二十度。"));
     assert(!strcmp(xz_display_text("天气工具暂时不可用，请稍后再试。"),"天气工具暂时不可用，请稍后再试。"));
     assert(!strcmp(xz_display_text("```c\nint x=1;\n```"),"```c\nint x=1;\n```"));
+    reset();working.phase=XZ_ERROR;failed_channel(false);
+    assert(outcome==SESSION_RENEW && working.phase==XZ_WAKING);
+    reset();failed_channel(true);assert(outcome==SESSION_CLOSED && working.phase==XZ_ERROR);
+    reset();working.restart_required=true;failed_channel(false);
+    assert(outcome==SESSION_CLOSED && working.phase==XZ_ERROR);working.restart_required=false;
+    reset();outcome=SESSION_PARK;failed_channel(false);assert(outcome==SESSION_PARK);
+    reset();cancel=true;failed_channel(false);assert(outcome==SESSION_CLOSED && working.phase==XZ_THINK);
 }
 '''
 
@@ -149,6 +167,10 @@ class AudioOrderingTest(unittest.TestCase):
                     ' unsigned char packet[XZ_PACKET_MAX+16];\n'
                     ' while (!atomic_load(&cancel)) {\n' + control + audio +
                     ' (void)got; } break; } }\n')
+        failed = source[source.index('  if (outcome == SESSION_CLOSED && c &&'):].split('\nfinish:', 1)[0]
+        function += ('static bool link_up; static bool xz_wifi_online(void){return link_up;}\n'
+                     'static void failed_channel(bool online){link_up=online;'
+                     'struct {atomic_bool failed;} channel={true}, *c=&channel;\n' + failed + '\n}\n')
         idf = Path(os.environ.get('IDF_PATH', str(Path.home() / 'esp/esp-idf-v5.5.3')))
         json = idf/'components/json/cJSON'
         with tempfile.TemporaryDirectory() as folder:

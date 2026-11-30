@@ -10,33 +10,41 @@
 #define TEXT_ARG(key)                                                                              \
   "{\"type\":\"object\",\"properties\":{\"" key "\":{\"type\":\"string\"}},\"required\":[\"" key   \
   "\"]}"
-enum { STATUS, VOLUME, BRIGHTNESS, PALETTE, INFO, SCREEN, ASSETS, REBOOT, WEATHER, STATIONS, RADIO };
+enum { STATUS, VOLUME, BRIGHTNESS, PALETTE, INFO, SCREEN, ASSETS, REBOOT, WEATHER, STATIONS, RADIO, STOCK };
+// The catalogue is immutable. Serialize its fixed JSON in flash so every
+// connection can advertise tools without building dozens of temporary nodes.
+#define TOOL_ENTRY(name, description, schema, annotations, user) \
+  {name, "{\"name\":" #name ",\"description\":" #description ",\"inputSchema\":" schema annotations "}", user}
+#define DEVICE_TOOL(name, description, schema) TOOL_ENTRY(name, description, schema, "", false)
+#define USER_TOOL(name, description, schema) \
+  TOOL_ENTRY(name, description, schema, ",\"annotations\":{\"audience\":[\"user\"]}", true)
 static const struct {
-  const char *name, *description, *schema;
+  const char *name, *json;
   bool user;
 } tools[] = {
-    {"self.get_device_status",
-     "Read current speaker volume and screen brightness before relative adjustments.", EMPTY,
-     false},
-    {"self.audio_speaker.set_volume",
+    DEVICE_TOOL("self.get_device_status",
+     "Read current speaker volume and screen brightness before relative adjustments.", EMPTY),
+    DEVICE_TOOL("self.audio_speaker.set_volume",
      "Set speaker volume. For louder or quieter, read current volume first.",
-     INT_ARG("volume", "0"), false},
-    {"self.screen.set_brightness",
+     INT_ARG("volume", "0")),
+    DEVICE_TOOL("self.screen.set_brightness",
      "Set screen brightness. For brighter or dimmer, read current brightness first.",
-     INT_ARG("brightness", "10"), false},
-    {"self.screen.set_theme", "Choose the official theme's light or dark palette.",
-     TEXT_ARG("theme"), false},
-    {"self.get_system_info", "Get chip, firmware and assets partition information.", EMPTY, true},
-    {"self.screen.get_info", "Read the LCD size and color mode.", EMPTY, true},
-    {"self.assets.set_download_url",
-     "Set the URL of an official assets.bin to install on next boot.", TEXT_ARG("url"), true},
-    {"self.reboot", "Restart the device to apply pending assets.", EMPTY, true},
-    {"self.weather.get_forecast", "Local weather today and tomorrow. Without a city use the saved city or ask the user. remember=true only for an explicit change of home city.",
-     "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"region\":{\"type\":\"string\"},\"remember\":{\"type\":\"boolean\"}}}", false},
-    {"self.radio.list_stations","List playable stations, optionally in a city. For 北京电台 or 深圳电台 ask which returned station to play. For more use next_page=true.",
-     "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"next_page\":{\"type\":\"boolean\"}}}",false},
-    {"self.radio.play_station","Play a requested named station e.g. 深圳音乐广播, or a number (1-3) on the last spoken page. Pass the city if known. Read choices if ambiguous.",
-     "{\"type\":\"object\",\"properties\":{\"station\":{\"type\":\"string\"},\"city\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3}}}",false}};
+     INT_ARG("brightness", "10")),
+    DEVICE_TOOL("self.screen.set_theme", "Choose the official theme's light or dark palette.",
+     TEXT_ARG("theme")),
+    USER_TOOL("self.get_system_info", "Get chip, firmware and assets partition information.", EMPTY),
+    USER_TOOL("self.screen.get_info", "Read the LCD size and color mode.", EMPTY),
+    USER_TOOL("self.assets.set_download_url",
+     "Set the URL of an official assets.bin to install on next boot.", TEXT_ARG("url")),
+    USER_TOOL("self.reboot", "Restart the device to apply pending assets.", EMPTY),
+    DEVICE_TOOL("self.weather.get_forecast", "Local weather today and tomorrow. Without a city use the saved city or ask the user. remember=true only for an explicit change of home city.",
+     "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"region\":{\"type\":\"string\"},\"remember\":{\"type\":\"boolean\"}}}"),
+    DEVICE_TOOL("self.radio.list_stations","List playable stations, optionally in a city. For 北京电台 or 深圳电台 ask which returned station to play. For more use next_page=true.",
+     "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"next_page\":{\"type\":\"boolean\"}}}"),
+    DEVICE_TOOL("self.radio.play_station","Play a live station by name (深圳音乐广播) or number (1-3 on the last page). Include the city if known. Clarify ambiguous names. For a song title, offer a music station and wait for the user to choose.",
+     "{\"type\":\"object\",\"properties\":{\"station\":{\"type\":\"string\"},\"city\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3}}}"),
+    DEVICE_TOOL("self.stock.get_quote", "Look up a stock price or mainland index by name or ticker. Read the source, unit and time. Ask about ambiguous listings. Never guess a price.",
+     "{\"type\":\"object\",\"properties\":{\"security\":{\"type\":\"string\"},\"market\":{\"type\":\"string\",\"enum\":[\"CN\",\"SH\",\"SZ\",\"BJ\",\"HK\",\"US\"]}},\"required\":[\"security\"]}")};
 #define TOOL_COUNT (sizeof tools / sizeof tools[0])
 static const char *str(const cJSON *o, const char *key) {
   const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
@@ -64,16 +72,8 @@ static cJSON *list(const cJSON *params) {
         continue;
       cursor = NULL;
     }
-    cJSON *tool = cJSON_CreateObject();
-    if (!tool || !cJSON_AddItemToArray(items, tool)) {
-      cJSON_Delete(tool);
-      goto fail;
-    }
-    if (!cJSON_AddStringToObject(tool, "name", tools[i].name) ||
-        !cJSON_AddStringToObject(tool, "description", tools[i].description) ||
-        !cJSON_AddRawToObject(tool, "inputSchema", tools[i].schema) ||
-        (tools[i].user && !cJSON_AddRawToObject(tool, "annotations", "{\"audience\":[\"user\"]}")))
-      goto fail;
+    cJSON entry = {.type = cJSON_Raw, .valuestring = (char *)tools[i].json};
+    if (!cJSON_AddItemReferenceToArray(items, &entry)) goto fail;
   }
   return root;
 fail:
@@ -136,6 +136,7 @@ static cJSON *invoke(unsigned i, const cJSON *arg, const xz_config_t *s, const x
     break;
   }
   case WEATHER:
+  case STOCK:
   case STATIONS:
   case RADIO:
     if (!d->online) return call_result("请在开始对话后重试。", true);

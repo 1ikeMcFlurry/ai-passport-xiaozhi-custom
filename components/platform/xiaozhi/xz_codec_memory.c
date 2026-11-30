@@ -1,13 +1,13 @@
 #include "xz_codec_memory.h"
-#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-// The pinned mono codec uses one large state and one56/8-byte wrapper.
-// Reserve only the state contiguously; bounded tracked wrappers use system heap.
+// The mono encoder needs one 24 KiB contiguous state even after a long period
+// of Wi-Fi and TLS traffic. Give voice, idle HTTPS and radio a shared workspace
+// at link time. Small codec wrappers still use the ordinary heap.
 #define CODEC_ARENA_BYTES (24u * 1024u)
 #define CODEC_SMALL_BYTES 64u
 #define CODEC_SMALL_SLOTS 8u
@@ -19,15 +19,16 @@ typedef struct codec_block {
   bool tls;
 } codec_block_t;
 #define CODEC_HEADER_BYTES ((sizeof(codec_block_t) + CODEC_ALIGNMENT - 1u) & ~(CODEC_ALIGNMENT - 1u))
-_Static_assert(((CODEC_ARENA_BYTES - (CODEC_ALIGNMENT - 1u)) & ~(CODEC_ALIGNMENT - 1u)) >=
-               24528u + CODEC_HEADER_BYTES,
-               "internally aligned arena must hold the pinned mono encoder");
+_Static_assert(CODEC_ARENA_BYTES >= 24528u + CODEC_HEADER_BYTES,
+               "the workspace must hold the pinned mono encoder");
+// The GIF dictionary plus its two canvases needs a few more bytes than Opus.
+static _Alignas(CODEC_ALIGNMENT) unsigned char workspace[CODEC_ARENA_BYTES + 16u];
 static portMUX_TYPE arena_guard = portMUX_INITIALIZER_UNLOCKED;
-static unsigned char *arena, *allocation;
+static unsigned char *arena;
 static TaskHandle_t owner;
 static TaskHandle_t radio_owner;
 static codec_block_t *first;
-static bool tls_loan, network_only;
+static bool tls_loan, standalone_loan, network_only, parked;
 static unsigned tls_live;
 // The pinned C3 MP3 decoder allocates its largest (8 KiB) work buffer last.
 // Hold it before smaller player/decoder allocations fragment the system heap.
@@ -38,7 +39,7 @@ typedef struct { void *pointer; size_t size; } codec_small_t;
 static codec_small_t small[CODEC_SMALL_SLOTS];
 
 static bool owned_module(const char *module) {
-  return arena && !network_only && owner == xTaskGetCurrentTaskHandle() &&
+  return arena && !network_only && !parked && owner == xTaskGetCurrentTaskHandle() &&
          module && strcmp(module, "AUD_Codec") == 0;
 }
 static bool radio_owned(void) {
@@ -46,8 +47,8 @@ static bool radio_owned(void) {
   return network_only && (task == owner || task == radio_owner);
 }
 static bool arena_contains(const void *pointer) {
-  uintptr_t address = (uintptr_t)pointer, base = (uintptr_t)allocation;
-  return allocation && address >= base && address - base < CODEC_ARENA_BYTES;
+  uintptr_t address = (uintptr_t)pointer, base = (uintptr_t)workspace;
+  return address >= base && address - base < sizeof workspace;
 }
 static codec_small_t *small_containing(const void *pointer) {
   uintptr_t address = (uintptr_t)pointer;
@@ -110,59 +111,65 @@ static void release_locked(codec_block_t *block) {
     } else at = at->next;
   }
 }
+static void claim_locked(void) {
+  arena = workspace;
+  owner = xTaskGetCurrentTaskHandle();
+  stats = (xz_codec_memory_stats_t){.capacity = CODEC_ARENA_BYTES};
+  first = (codec_block_t *)arena;
+  *first = (codec_block_t){.span = CODEC_ARENA_BYTES - CODEC_HEADER_BYTES, .available = true};
+}
 bool xz_codec_memory_begin(void) {
   taskENTER_CRITICAL(&arena_guard);
-  bool busy = arena != NULL;
+  if (parked && !tls_loan && owner == xTaskGetCurrentTaskHandle()) {
+    parked = false;
+    stats = (xz_codec_memory_stats_t){.capacity = stats.capacity};
+    taskEXIT_CRITICAL(&arena_guard);
+    return true;
+  }
+  bool available = owner == NULL;
+  if (available) claim_locked();
   taskEXIT_CRITICAL(&arena_guard);
-  if (busy) return false;
-  // TLSF aligned_alloc searches a larger block for leading alignment gaps.
-  // A freed24KiB region can satisfy malloc(24KiB) while that search fails.
-  // Own the ordinary allocation and align its usable slice internally instead.
-  unsigned char *memory = heap_caps_malloc(CODEC_ARENA_BYTES, MALLOC_CAP_8BIT);
-  if (memory) memset(memory, 0, CODEC_ARENA_BYTES);
+  return available;
+}
+static bool idle_locked(void) {
+  return stats.used == 0 && stats.small_live == 0 && !tls_loan && !tls_live &&
+         !radio_work_live && !radio_owner;
+}
+
+bool xz_codec_memory_park(void) {
   taskENTER_CRITICAL(&arena_guard);
-  if (arena) {
-    taskEXIT_CRITICAL(&arena_guard);
-    if (memory) heap_caps_free(memory);
-    return false;
-  }
-  stats = (xz_codec_memory_stats_t){.capacity = CODEC_ARENA_BYTES};
-  if (!memory) {
-    allocation_failed(CODEC_ARENA_BYTES);
+  if (!arena || owner != xTaskGetCurrentTaskHandle() || !idle_locked()) {
     taskEXIT_CRITICAL(&arena_guard);
     return false;
   }
-  size_t prefix = (CODEC_ALIGNMENT - ((uintptr_t)memory & (CODEC_ALIGNMENT - 1u))) &
-                  (CODEC_ALIGNMENT - 1u);
-  stats.capacity = (CODEC_ARENA_BYTES - prefix) & ~(CODEC_ALIGNMENT - 1u);
-  allocation = memory;
-  arena = memory + prefix;
-  owner = xTaskGetCurrentTaskHandle();
-  tls_loan = false;
-  tls_live = 0;
+  void *external = arena_contains(radio_work) ? NULL : radio_work;
+  radio_work = NULL;
   network_only = false;
-  first = (codec_block_t *)arena;
+  parked = true;
+  // All blocks have coalesced. Rejoin the tail if MP3 borrowed its 8 KiB.
   first->span = stats.capacity - CODEC_HEADER_BYTES;
-  first->next = NULL;
-  first->available = true;
+  unsigned char *payload = arena + CODEC_HEADER_BYTES;
+  size_t bytes = first->span;
   taskEXIT_CRITICAL(&arena_guard);
+  free(external);
+  memset(payload, 0, bytes);
   return true;
 }
+
 bool xz_codec_memory_end(void) {
   taskENTER_CRITICAL(&arena_guard);
   if (!arena) { taskEXIT_CRITICAL(&arena_guard); return true; }
   if (owner != xTaskGetCurrentTaskHandle()) { taskEXIT_CRITICAL(&arena_guard); return false; }
-  bool clean = stats.used == 0 && stats.small_live == 0 && !tls_loan && !tls_live && !radio_work_live && !radio_owner;
+  bool clean = idle_locked();
   codec_small_t remaining[CODEC_SMALL_SLOTS];
   memcpy(remaining, small, sizeof small);
   memset(small, 0, sizeof small);
   stats.small_used = stats.small_live = 0;
-  unsigned char *memory = allocation;
-  void *radio_memory = radio_work;
+  void *radio_memory = arena_contains(radio_work) ? NULL : radio_work;
   radio_work = NULL; radio_work_live = false;
   radio_owner = NULL;
-  allocation = arena = NULL; owner = NULL; first = NULL; stats.used = 0; tls_loan = false;
-  network_only = false;
+  arena = NULL; first = NULL; stats.used = 0; tls_loan = standalone_loan = false;
+  network_only = parked = false;
   tls_live = 0;
   taskEXIT_CRITICAL(&arena_guard);
   free(radio_memory);
@@ -172,8 +179,12 @@ bool xz_codec_memory_end(void) {
       free(remaining[i].pointer);
     }
   }
-  memset(memory, 0, CODEC_ARENA_BYTES);
-  heap_caps_free(memory);
+  // Keep ownership until the wipe is complete. A new HTTP/voice task must
+  // never see the old samples or have its allocations cleared by this task.
+  memset(workspace, 0, sizeof workspace);
+  taskENTER_CRITICAL(&arena_guard);
+  owner = NULL;
+  taskEXIT_CRITICAL(&arena_guard);
   return clean;
 }
 void xz_codec_memory_snapshot(xz_codec_memory_stats_t *out) {
@@ -182,33 +193,72 @@ void xz_codec_memory_snapshot(xz_codec_memory_stats_t *out) {
   *out = stats;
   taskEXIT_CRITICAL(&arena_guard);
 }
-bool xz_codec_memory_loan_begin(void) {
+void *xz_image_scratch_alloc(size_t size) {
   taskENTER_CRITICAL(&arena_guard);
-  bool ok = arena && owner == xTaskGetCurrentTaskHandle() && !tls_loan &&
+  bool available = !owner && size && size <= sizeof workspace;
+  if (available) owner = xTaskGetCurrentTaskHandle();
+  taskEXIT_CRITICAL(&arena_guard);
+  return available ? workspace : calloc(1, size);
+}
+void xz_image_scratch_free(void *memory) {
+  if (memory != workspace) {
+    free(memory);
+    return;
+  }
+  taskENTER_CRITICAL(&arena_guard);
+  bool owned = !arena && owner == xTaskGetCurrentTaskHandle();
+  taskEXIT_CRITICAL(&arena_guard);
+  if (!owned) return;
+  memset(workspace, 0, sizeof workspace);
+  taskENTER_CRITICAL(&arena_guard);
+  owner = NULL;
+  taskEXIT_CRITICAL(&arena_guard);
+}
+static bool loan_begin(bool idle_only) {
+  taskENTER_CRITICAL(&arena_guard);
+  if (!owner) {
+    claim_locked();
+    standalone_loan = true;
+  }
+  bool eligible = idle_only ? (standalone_loan || parked) : !parked;
+  bool ok = arena && eligible && owner == xTaskGetCurrentTaskHandle() && !tls_loan &&
             stats.used == 0 && stats.small_live == 0;
   if (ok) tls_loan = true;
   taskEXIT_CRITICAL(&arena_guard);
   return ok;
 }
+bool xz_codec_memory_loan_begin(void) { return loan_begin(false); }
+bool xz_codec_memory_idle_loan_begin(void) { return loan_begin(true); }
 bool xz_codec_memory_loan_end(void) {
   taskENTER_CRITICAL(&arena_guard);
   // During radio, smaller MP3 state may use the tail left by the fixed TLS
   // record. HTTP cleanup must free every TLS block, not the still-live decoder.
   bool ok = tls_loan && owner == xTaskGetCurrentTaskHandle() &&
             tls_live == 0 && (network_only || stats.used == 0);
+  bool release = ok && standalone_loan;
+  bool wipe_parked = ok && parked;
   if (ok) tls_loan = false;
   taskEXIT_CRITICAL(&arena_guard);
+  if (release) return xz_codec_memory_end();
+  // TLS may have left payload and split-block headers in the free span.
+  // Restore exactly the cleared reservation that the next Opus start expects.
+  if (wipe_parked) return xz_codec_memory_park();
   return ok;
 }
 bool xz_codec_memory_network_only(void) {
   taskENTER_CRITICAL(&arena_guard);
-  bool ok = arena && owner == xTaskGetCurrentTaskHandle() && !tls_loan && !network_only &&
+  bool ok = arena && !parked && owner == xTaskGetCurrentTaskHandle() && !tls_loan && !network_only &&
             stats.used == 0 && stats.small_live == 0;
   taskEXIT_CRITICAL(&arena_guard);
   if (!ok) return false;
   void *memory = malloc(8192);
-  if (!memory) return false;
   taskENTER_CRITICAL(&arena_guard);
+  if (!memory) {
+    // Reserve the decoder's last allocation before its smaller requests can
+    // split the pool. TLS may still use the remaining arena and system heap.
+    first->span -= 8192;
+    memory = arena + stats.capacity - 8192;
+  }
   radio_work = memory; radio_work_live = false; network_only = true;
   taskEXIT_CRITICAL(&arena_guard);
   return true;

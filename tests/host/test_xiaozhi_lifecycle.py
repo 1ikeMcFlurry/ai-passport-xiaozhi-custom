@@ -17,14 +17,17 @@ BOUNDARY = r'''
 #define ESP_LOGE(...) ((void)0)
 #define MALLOC_CAP_8BIT 1
 #define pdPASS 1
+#define taskENTER_CRITICAL(x) ((void)0)
+#define taskEXIT_CRITICAL(x) ((void)0)
 typedef void *TaskHandle_t;
 static atomic_bool running, cancel, requested_talk, requested_interrupt, requested_end, requested_resume, welcome_visible, setup_confirmed, worker_finished;
+static atomic_bool idle_probe_cancel;
 static bool setup_requested, radio_owned;
 static TaskHandle_t voice_task;
 static struct { unsigned revision; int phase, stage; bool restart_required; } working;
 enum { XZ_ERROR, XZ_WIFI, XZ_OFF, XZ_BOOT };
 enum { XZ_STAGE_DEVICE };
-static bool radio_active=true, pause_fail, resume_fail, task_fail;
+static bool radio_active=true, pause_fail, resume_fail, task_fail, stop_at_pause;
 static unsigned created, deleted, paused, resumed, task_bytes;
 static unsigned aes_initialized, aes_freed, aes_irq_allocations;
 typedef struct { unsigned char key[40]; } mbedtls_aes_context;
@@ -39,9 +42,16 @@ static void mbedtls_aes_free(mbedtls_aes_context *ctx) {
 }
 static void status(int phase,const char *text) { (void)text; working.phase=phase; working.revision++; }
 static unsigned esp_get_free_heap_size(void) { return radio_active ? 31304 : 109000-task_bytes; }
-static unsigned heap_caps_get_largest_free_block(int cap) { (void)cap; return radio_active ? 23552 : 100000-task_bytes; }
+static unsigned heap_caps_get_largest_free_block(int cap) { (void)cap; return radio_active ? 23552 : 27*1024-task_bytes; }
 static void run(void *arg) { (void)arg; }
-static bool pause_radio(void) { assert(aes_irq_ready&&aes_initialized==aes_freed&&aes_initialized>paused);paused++; if(pause_fail)return false; radio_active=false; return true; }
+void xiaozhi_stop(void);
+static bool pause_radio(void) {
+    assert(aes_irq_ready&&aes_initialized==aes_freed&&aes_initialized>paused);
+    paused++;
+    if(stop_at_pause)xiaozhi_stop();
+    if(pause_fail)return false;
+    radio_active=false; return true;
+}
 static bool resume_radio(void) {
     resumed++; assert(task_bytes==0); // BLE must not compete with the voice stack.
     if(resume_fail)return false; radio_active=true; return true;
@@ -60,7 +70,7 @@ static void vTaskDelete(TaskHandle_t task) {
 CASES = r'''
 int main(void) {
     assert(xiaozhi_start(false)); // Previously fails at the real startup block limit.
-    assert(running && !radio_active && created==1 && paused==1);
+    assert(running && !radio_active && created==1 && paused==1 && task_bytes==27*1024);
     assert(!xiaozhi_start(false) && created==1);
     xiaozhi_service(); assert(!deleted && !resumed && running);
     atomic_store(&worker_finished,true); xiaozhi_service();
@@ -75,9 +85,13 @@ int main(void) {
     assert(!running && radio_active && !task_bytes && working.phase==XZ_ERROR);
     task_fail=false; pause_fail=true; assert(!xiaozhi_start(false));
     assert(!running && working.restart_required); pause_fail=false;
+    stop_at_pause=true; assert(xiaozhi_start_update());
+    assert(pending_mode==WORK_CLOSED && cancel);
+    worker_finished=true; xiaozhi_service(); stop_at_pause=false;
+    assert(!running && radio_active && !task_bytes);
     assert(xiaozhi_start(false)); resume_fail=true; worker_finished=true;
     xiaozhi_service(); assert(!running && working.restart_required && !task_bytes);
-    assert(aes_initialized==24&&aes_freed==24&&aes_irq_allocations==1);
+    assert(aes_initialized==25&&aes_freed==25&&aes_irq_allocations==1);
     puts("voice lifecycle: AES IRQ before BLE release, allocation, repeat, cancellation and radio failures passed");
 }
 '''
@@ -94,7 +108,8 @@ class VoiceTaskLifecycleTest(unittest.TestCase):
             c, exe = Path(folder)/'lifecycle.c', Path(folder)/'lifecycle'
             from test_xz_channel_memory import function
             helper = function(source,'prepare_aes_interrupt') if 'static void prepare_aes_interrupt(' in source else ''
-            c.write_text(BOUNDARY+helper+tail+shim+CASES)
+            modes=source[source.index('typedef enum { WORK_CLOSED'):source.index('static atomic_bool requested_interrupt')]
+            c.write_text(BOUNDARY+modes+function(source,'xiaozhi_stop')+helper+tail+shim+CASES)
             subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Wno-unused-function',
                             '-Wno-unused-variable','-fsanitize=undefined',str(c),'-o',str(exe)],check=True)
             subprocess.run([str(exe)],check=True,timeout=5)

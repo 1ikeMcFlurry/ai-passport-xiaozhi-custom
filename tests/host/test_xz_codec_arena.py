@@ -1,4 +1,4 @@
-"""Build the production temporary codec allocator against deterministic heap/tasks."""
+"""Exercise the shared voice workspace with a controlled heap and task identities."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,27 +14,16 @@ BOUNDARY=r'''
 #include <string.h>
 #include <stddef.h>
 static unsigned heap_allocs,heap_frees;
-static bool fragmented,reserve_fail,alignment_gap;
-static unsigned reserve_offset;
-static size_t reserve_limit=25600,reserve_bytes;
+static bool fragmented;
+static size_t system_limit=SIZE_MAX;
 static unsigned small_fail;
 static bool require_small_wipe;
 static struct {void *pointer;size_t size;} small_heap[64];
-static unsigned char *reserve_storage,*reserve_pointer;
 static void *current_task=(void *)1;
-static void *system_malloc(size_t n){if(fragmented&&n>=24000)return NULL;if(n<=64&&small_fail){small_fail--;return NULL;}heap_allocs++;void *p=malloc(n);if(p&&n<=64){unsigned i;for(i=0;i<64&&small_heap[i].pointer;i++){}assert(i<64);small_heap[i].pointer=p;small_heap[i].size=n;}return p;}
+static void *system_malloc(size_t n){if(n>system_limit||(fragmented&&n>=24000))return NULL;if(n<=64&&small_fail){small_fail--;return NULL;}heap_allocs++;void *p=malloc(n);if(p&&n<=64){unsigned i;for(i=0;i<64&&small_heap[i].pointer;i++){}assert(i<64);small_heap[i].pointer=p;small_heap[i].size=n;}return p;}
 static void *system_calloc(size_t n,size_t s){if(n&&s>SIZE_MAX/n)return NULL;void *p=system_malloc(n*s);if(p)memset(p,0,n*s);return p;}
 static void *system_realloc(void *p,size_t n){if(fragmented&&n>=24000)return NULL;return realloc(p,n);}
 static void system_free(void *p){if(p){for(unsigned i=0;i<64;i++)if(small_heap[i].pointer==p){if(require_small_wipe)for(size_t b=0;b<small_heap[i].size;b++)assert(((unsigned char *)p)[b]==0);small_heap[i].pointer=NULL;break;}heap_frees++;free(p);}}
-static void *heap_caps_aligned_alloc(size_t a,size_t n,unsigned cap){assert(a==16&&cap==1);if(reserve_fail||alignment_gap)return NULL;heap_allocs++;return aligned_alloc(a,n);}
-static void *heap_caps_malloc(size_t n,unsigned cap){
- assert(cap==1);if(reserve_fail||n>reserve_limit)return NULL;reserve_bytes=n;assert(!reserve_storage);heap_allocs++;
- reserve_storage=aligned_alloc(16,n+16);assert(reserve_storage);reserve_pointer=reserve_storage+reserve_offset;return reserve_pointer;
-}
-static void heap_caps_free(void *p){
- if(p==reserve_pointer&&reserve_storage){for(unsigned i=0;i<reserve_bytes;i++)assert(reserve_pointer[i]==0);heap_frees++;free(reserve_storage);reserve_storage=reserve_pointer=NULL;}
- else system_free(p);
-}
 static void *xTaskGetCurrentTaskHandle(void){return current_task;}
 #define malloc system_malloc
 #define calloc system_calloc
@@ -90,11 +79,11 @@ int main(void){
  media_lib_free(p);media_lib_free(p);assert(heap_frees==before); // No underflow/system free.
  assert(!media_lib_module_malloc("AUD_Codec",SIZE_MAX));
  assert(!xz_codec_memory_begin()); // An active arena cannot be replaced/leaked.
- before=heap_frees;assert(xz_codec_memory_end());assert(heap_frees==before+1);
- // Every session returns its region; no permanent BSS heap reservation.
+ before=heap_frees;assert(xz_codec_memory_end());assert(heap_frees==before);
+ // After full cleanup the next session can claim the same fixed workspace.
  fragmented=false;
  for(unsigned i=0;i<20;i++){assert(xz_codec_memory_begin());p=media_lib_module_malloc("AUD_Codec",24524);assert(p);media_lib_free(p);assert(xz_codec_memory_end());}
- reserve_fail=true;assert(!xz_codec_memory_begin());reserve_fail=false;
+ fragmented=true;assert(xz_codec_memory_begin());assert(xz_codec_memory_end());
  assert(xz_codec_memory_begin());p=media_lib_module_malloc("AUD_Codec",8);assert(p);
  assert(!xz_codec_memory_end()); // Leaked SDK allocations are reported and reclaimed.
  xz_codec_memory_snapshot(&stats);assert(stats.used==0&&stats.small_used==0&&stats.small_live==0);
@@ -114,6 +103,61 @@ void media_lib_free(void *p){free(p);}
 
 
 class CodecArenaTest(unittest.TestCase):
+ def test_repeated_voice_radio_switch_with_fragmented_heap(self):
+  self._run_case(r'''
+int main(void) {
+  assert(xz_codec_memory_begin());
+  fragmented = true; // No 24 KiB heap block exists throughout these handoffs.
+  for (unsigned turn = 0; turn < 300; ++turn) {
+    system_limit = turn % 3 == 0 ? 8192 : 5000;
+    void *enc = media_lib_module_malloc("AUD_Codec", 24524);
+    assert(enc && !xz_codec_memory_park() && !xz_codec_memory_idle_loan_begin());
+    for (unsigned i = 0; i < 24524; ++i) assert(!((unsigned char *)enc)[i]);
+    memset(enc, 0x55, 24524); media_lib_free(enc);
+    void *dec = media_lib_module_malloc("AUD_Codec", 17784);
+    assert(dec); media_lib_free(dec);
+    assert(xz_codec_memory_network_only() && xz_codec_memory_loan_begin());
+    assert(!xz_codec_memory_idle_loan_begin());
+    if (turn % 3 == 2) {
+      // TLS record won't fit alongside internal MP3 scratch and the external
+      // heap can't fit it either. A failed connection must release both.
+      assert(!__wrap_esp_mbedtls_mem_calloc(1, 17058));
+    } else {
+      void *tls = turn % 3 == 0 ? __wrap_esp_mbedtls_mem_calloc(1, 17058) : NULL;
+      assert(turn % 3 || tls);
+      current_task = (void *)2;
+      assert(xz_codec_memory_radio_enter() && !xz_codec_memory_park());
+      const unsigned sizes[] = {68,1968,4224,2304,2312,4224,2304,2312,8192};
+      void *mp3[9];
+      for (unsigned i = 0; i < 9; ++i) {
+        mp3[i] = media_lib_module_calloc("AUD_Codec", 1, sizes[i]);
+        assert(mp3[i]); memset(mp3[i], 0xaa, sizes[i]);
+      }
+      assert(arena_contains(mp3[8]) == (turn % 3 == 1));
+      current_task = (void *)1; __wrap_esp_mbedtls_mem_free(tls);
+      assert(!xz_codec_memory_park());
+      current_task = (void *)2;
+      for (unsigned i = 0; i < 9; ++i) media_lib_free(mp3[i]);
+      xz_codec_memory_radio_leave(); current_task = (void *)1;
+    }
+    assert(xz_codec_memory_loan_end() && xz_codec_memory_park());
+    assert(!xz_codec_memory_loan_begin() && !xz_codec_memory_radio_enter());
+    current_task=(void *)2;
+    assert(!xz_codec_memory_idle_loan_begin());
+    current_task=(void *)1;
+    assert(xz_codec_memory_idle_loan_begin());
+    void *notice_tls=__wrap_esp_mbedtls_mem_calloc(1,17058);
+    assert(notice_tls && arena_contains(notice_tls) && !xz_codec_memory_begin());
+    __wrap_esp_mbedtls_mem_free(notice_tls);
+    assert(xz_codec_memory_loan_end() && !xz_codec_memory_loan_begin());
+    assert(heap_allocs == heap_frees); // The parked workspace consumes no heap blocks.
+    current_task = (void *)2; assert(!xz_codec_memory_begin() && !xz_codec_memory_end());
+    current_task = (void *)1; assert(xz_codec_memory_begin());
+  }
+  assert(xz_codec_memory_end() && heap_allocs == heap_frees);
+  puts("300 fragmented-heap handoffs: HTTP, HTTPS, failed TLS, clean voice reuse and full worker exit PASS");
+}
+''')
  def test_radio_worker_borrows_decoder_storage_without_tls_ownership(self):
   self._run_case(r'''
 int main(void){
@@ -176,12 +220,12 @@ int main(void){
  def test_https_borrows_reserved_storage_without_exposing_it_to_heap_fragmentation(self):
   self._run_case(r'''
 int main(void){
- assert(!xz_codec_memory_loan_begin());
+ assert(xz_codec_memory_loan_begin());assert(xz_codec_memory_loan_end());
  for(unsigned pass=0;pass<100;pass++){
-  reserve_offset=(pass%4)*4;reserve_fail=false;assert(xz_codec_memory_begin());
+  assert(xz_codec_memory_begin());
   void *codec=media_lib_module_malloc("AUD_Codec",24524);assert(codec);
   assert(!xz_codec_memory_loan_begin());media_lib_free(codec);
-  fragmented=reserve_fail=true; // Re-reserving the arena after HTTPS would fail.
+  fragmented=true; // The heap is too fragmented for a new codec state.
   assert(xz_codec_memory_loan_begin());assert(!xz_codec_memory_loan_begin());
   void *record=__wrap_esp_mbedtls_mem_calloc(1,16717);
   void *handshake=__wrap_esp_mbedtls_mem_calloc(1,4096);
@@ -211,16 +255,17 @@ int main(void){
  def test_retry_24k_region_tracks_small_wrapper_failures_and_reclaims_sdk_leaks(self):
   cases=r'''
 int main(void){
- reserve_limit=24576;alignment_gap=true;fragmented=true;require_small_wipe=true;
+ fragmented=true;require_small_wipe=true;
  for(unsigned pass=0;pass<100;pass++){
-  reserve_offset=(pass%4)*4;unsigned a=heap_allocs,f=heap_frees;
-  assert(xz_codec_memory_begin()&&"retry has only a24KiB allocation class remaining");
+  unsigned a=heap_allocs,f=heap_frees;
+  assert(xz_codec_memory_begin()&&"retry must start on a fragmented heap");
   void *w=media_lib_module_calloc("AUD_Codec",1,56),*p=media_lib_module_malloc("AUD_Codec",24524);
   assert(w&&p&&((uintptr_t)p%16)==0);memset(p,0x73,24524);
   assert(!media_lib_module_malloc("AUD_Codec",24524)); // No system fallback for state.
   media_lib_free(p);media_lib_free(w);
-  reserve_pointer[0]=0x55;reserve_pointer[24575]=0x55;
-  assert(xz_codec_memory_end()&&!reserve_storage&&heap_allocs==a+2&&heap_frees==f+2);
+  workspace[24575]=0x55;
+  assert(xz_codec_memory_end()&&!owner&&heap_allocs==a+1&&heap_frees==f+1);
+  for(size_t i=0;i<sizeof workspace;i++)assert(!workspace[i]);
  }
  assert(xz_codec_memory_begin());
  small_fail=1;unsigned a=heap_allocs;assert(!media_lib_module_calloc("AUD_Codec",1,56));assert(heap_allocs==a);
@@ -252,7 +297,7 @@ int main(void){
  w=media_lib_module_calloc("AUD_Codec",1,8);assert(w);
  large=media_lib_module_malloc("AUD_Codec",24524);assert(large);
  assert(!media_lib_module_malloc("AUD_Codec",17784));media_lib_free(large);
- f=heap_frees;assert(!xz_codec_memory_end()&&heap_frees==f+2&&!reserve_storage);
+ f=heap_frees;assert(!xz_codec_memory_end()&&heap_frees==f+1&&!owner);
  xz_codec_memory_snapshot(&stats);assert(stats.small_live==0&&stats.small_used==0);
  require_small_wipe=false;f=heap_frees;media_lib_free(foreign);media_lib_free(other);assert(heap_frees==f+2);
  assert(xz_codec_memory_begin());assert(xz_codec_memory_end());
@@ -261,31 +306,36 @@ int main(void){
 }
 '''
   self._run_case(cases)
- def test_exact_retry_region_is_usable_without_aligned_allocator_search_gap(self):
-  cases=r'''
+ def test_cold_start_and_worker_recreation_after_update_and_theme_on_small_heap(self):
+  self._run_case(r'''
 int main(void){
- // Actual C3 retry: voice28KiB consumes the30288-byte block; a separate
- // exact24KiB ordinary allocation block remains. TLSF memalign needs
- // an additional leading-gap search size, so that legacy request fails.
- alignment_gap=true;
+ fragmented=true;system_limit=4096;
  for(unsigned pass=0;pass<100;pass++){
-  reserve_offset=(pass%4)*4;unsigned a=heap_allocs,f=heap_frees;
-  assert(xz_codec_memory_begin()&&"exact ordinary24KiB block must be usable after voice stack allocation");
-  xz_codec_memory_stats_t stats;xz_codec_memory_snapshot(&stats);
-  assert(stats.capacity>=24560&&stats.capacity<=24576&&stats.capacity%16==0);
+  unsigned a=heap_allocs,f=heap_frees;
+  assert(xz_codec_memory_loan_begin()); // No live voice task during the update.
+  void *record=__wrap_esp_mbedtls_mem_calloc(1,17058);assert(record&&arena_contains(record));
+  assert(!xz_codec_memory_loan_end());
+  current_task=(void *)2;assert(!xz_codec_memory_begin()&&!xz_codec_memory_loan_begin());
+  current_task=(void *)1;__wrap_esp_mbedtls_mem_free(record);assert(xz_codec_memory_loan_end()&&!owner);
+  unsigned char *pixels=xz_image_scratch_alloc(24578);assert(pixels==workspace);
+  assert(!xz_codec_memory_begin()&&!xz_codec_memory_loan_begin());
+  for(unsigned i=0;i<24578;i++)assert(!pixels[i]);
+  memset(pixels,0x72,24578);current_task=(void *)2;xz_image_scratch_free(pixels);
+  assert(pixels[24577]==0x72&&!xz_codec_memory_begin());
+  current_task=(void *)1;xz_image_scratch_free(pixels);assert(!owner);
+  current_task=(void *)3;assert(xz_codec_memory_begin());
   void *wrapper=media_lib_module_calloc("AUD_Codec",1,56),*state=media_lib_module_malloc("AUD_Codec",24524);
-  assert(wrapper&&state&&((uintptr_t)wrapper%16)==0&&((uintptr_t)state%16)==0);
+  assert(wrapper&&state&&((uintptr_t)state%16)==0);
+  for(unsigned i=0;i<24524;i++)assert(!((unsigned char *)state)[i]);
   memset(state,0x42,24524);media_lib_free(state);media_lib_free(wrapper);
-  xz_codec_memory_snapshot(&stats);assert(stats.used==0&&stats.peak==stats.capacity);
-  media_lib_free(reserve_pointer);assert(heap_frees==f+1); // Prefix/header is owned, not a system-free pointer.
-  size_t prefix=(size_t)(arena-reserve_pointer);memset(reserve_pointer,0x55,prefix);
-  reserve_pointer[24575]=0x66; // End must wipe prefix AND unused tail, then free original base.
-  assert(xz_codec_memory_end()&&!reserve_storage&&heap_allocs==a+2&&heap_frees==f+2);
+  media_lib_free(workspace);assert(heap_frees==f+1); // Interior/header never goes to system free.
+  assert(xz_codec_memory_end()&&!owner&&heap_allocs==a+1&&heap_frees==f+1);
+  for(size_t i=0;i<sizeof workspace;i++)assert(!workspace[i]);
+  current_task=(void *)1;
  }
- puts("exact retry region, internal16align offsets0/4/8/12, real encoder requests and100 complete ownership returns PASS");
+ puts("100 standalone TLS checks, theme decodes and brand new voice workers on a 4 KiB heap PASS");
 }
-'''
-  self._run_case(cases)
+''')
  def test_codec_allocations_survive_fragmentation_without_stealing_other_owners(self):
   self._run_case(CASES)
  def _run_case(self,cases):
@@ -317,7 +367,7 @@ class CodecArenaLifecycleTest(unittest.TestCase):
 static xz_view_t working;
 static atomic_bool cancel;
 static bool setup_requested;
-enum {XZ_OFFICIAL_AVATAR=2,SESSION_THEME_FAILED=9,SESSION_RADIO=10};
+enum {SESSION_CLOSED=0,XZ_OFFICIAL_AVATAR=2,SESSION_THEME_FAILED=9,SESSION_RADIO=10};
 static int outcome;
 static bool xz_theme_pending_boot(void){return false;}
 static bool xz_theme_download(const atomic_bool *c){(void)c;assert(0);return false;}
@@ -334,8 +384,9 @@ static bool codec_probe(void){
  assert(a&&b);media_lib_free(b);media_lib_free(a);return scenario!=2;
 }
 static bool xz_wifi_open(bool setup,atomic_bool *c,void (*fn)(xz_phase_t,const char *),char *hotspot,char *password){
- (void)setup;(void)fn;(void)hotspot;(void)password;wifi_calls++;
- assert(arena&&probe_calls==1);fragmented=true;
+ (void)fn;(void)hotspot;(void)password;wifi_calls++;
+ if(setup){assert(!arena && !probe_calls && !setup_requested);if(scenario==7)atomic_store(c,true);return scenario!=7;}
+ assert(arena&&probe_calls==(scenario==6?0U:1U));fragmented=true;
  if(scenario==4)atomic_store(c,true);
  return scenario!=3&&scenario!=4;
 }
@@ -347,24 +398,30 @@ static cJSON *xz_cloud_config(atomic_bool *c,void (*fn)(xz_phase_t,const char *)
  void *a=media_lib_module_malloc("AUD_Codec",24524);assert(a);media_lib_free(a);
  if(scenario==5)atomic_store(c,true);return NULL;
 }
-static void xz_wifi_idle_power(bool idle){(void)idle;}
+static void xz_wifi_idle_power(bool idle){(void)idle;if(scenario==8)fragmented=true;}
 '''
   cases=r'''
-int main(void){for(scenario=0;scenario<6;scenario++){
- fragmented=false;reserve_fail=scenario==1;cancel=false;probe_calls=wifi_calls=cloud_calls=close_calls=0;
+int main(void){for(scenario=0;scenario<7;scenario++){
+ fragmented=scenario==1;cancel=false;probe_calls=wifi_calls=cloud_calls=close_calls=0;
  unsigned before=heap_frees;run_startup();assert(!arena);
- assert(heap_frees==before+(scenario==1?0U:2U));
- assert(probe_calls==(scenario==1?0U:1U));
- assert(wifi_calls==(scenario==1||scenario==2?0U:1U));
- assert(cloud_calls==(scenario==0||scenario==5?1U:0U));
- }puts("production lifecycle: reserve/probe before WiFi, TLS-compatible owner reuse, per-conversation arena release on cancellation/failure PASS");}
+ assert(heap_frees==before+(scenario==6?0U:1U));
+ assert(probe_calls==(scenario==6?0U:1U));
+ assert(wifi_calls==(scenario==2?0U:1U));
+ assert(cloud_calls==(scenario==0||scenario==1||scenario==5||scenario==6?1U:0U));
+ }
+ for(scenario=7;scenario<=8;scenario++){
+   fragmented=true;setup_requested=true;cancel=false;probe_calls=wifi_calls=cloud_calls=0;
+   run_startup();assert(!arena&&!setup_requested&&wifi_calls==1);
+   assert(probe_calls==(unsigned)(scenario==8)&&cloud_calls==(unsigned)(scenario==8));
+ }
+ puts("production lifecycle: manual setup opens without a codec arena; cancel and saved-network voice startup PASS");}
 '''
   with tempfile.TemporaryDirectory(prefix='passport-codec-arena-lifecycle-') as folder:
    folder=Path(folder);(folder/'freertos').mkdir()
    (folder/'esp_heap_caps.h').write_text('#define MALLOC_CAP_8BIT 1\n')
    (folder/'freertos/FreeRTOS.h').write_text('typedef int portMUX_TYPE;\n#define portMUX_INITIALIZER_UNLOCKED 0\n#define taskENTER_CRITICAL(g) ((void)(g))\n#define taskEXIT_CRITICAL(g) ((void)(g))\n')
    (folder/'freertos/task.h').write_text('typedef void *TaskHandle_t;\n')
-   code=BOUNDARY+(component/'xz_codec_memory.c').read_text()+stubs+function(source,'reconnect_status')+'static void run_startup(void){cJSON *cloud=NULL;bool codec_memory_owned=false,warm=false,online=false,*wifi_up=&online;\n'+startup+'(void)cloud;(void)cloud_cached;finish:\n'+end+'}\n'+cases
+   code=BOUNDARY+(component/'xz_codec_memory.c').read_text()+stubs+function(source,'reconnect_status')+'static void run_startup(void){cJSON *cloud=NULL;bool codec_memory_owned=false,warm=false,online=false,*wifi_up=&online,checked=scenario==6,*codecs_checked=&checked;\n'+startup+'(void)cloud;(void)cloud_cached;finish:\n'+end+'}\n'+cases
    src,exe=folder/'lifecycle.c',folder/'lifecycle';src.write_text(code)
    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Wno-unused-function','-Werror','-fsanitize=undefined',
     '-I',str(folder),'-I',str(component),'-I',str(component/'include'),'-I',str(ROOT/'components/core/ports/include'),str(src),'-o',str(exe)],check=True)

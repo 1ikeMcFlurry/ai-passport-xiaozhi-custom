@@ -11,56 +11,10 @@ from pet_art_pack import validate_pack
 from compact_faces import STRIPS
 from companion_pack import validate as validate_companion
 
-SECTOR = 4096
+from check_installer import JOURNAL, PROTECTED, SECTOR, check, partitions, verify_esp
+
 APP_OFFSET = 0x10000
-JOURNAL = 0x6b8000
-MAX_DOWNLOAD = 6_000_000  # Also fits users/clients that interpret MB as decimal.
-PROTECTED = {"netcfg": (1, 2, 0x6bc000, 0x4000),
-             "recovery": (0, 0x20, 0x6c0000, 0x140000)}
-
-
-def check(ok, message):
-    if not ok:
-        raise ValueError(message)
-
-
-def partitions(table):
-    check(len(table) == 0xc00, "Incomplete partition table")
-    parts = {}
-    last_end = 0x9000
-    for at in range(0, len(table), 32):
-        tag, kind, subtype, start, size, label, flags = struct.unpack_from("<HBBII16sI", table, at)
-        if tag == 0xebeb:
-            check(table[at+16:at+32] == hashlib.md5(table[:at]).digest(), "Partition table MD5")
-            check(all(parts.get(k) == v for k, v in PROTECTED.items()), "Recovery partitions changed")
-            return parts
-        name = label.split(b"\0")[0].decode("ascii")
-        check(tag == 0x50aa and flags == 0 and kind in (0, 1) and name and name not in parts,
-              "Unsupported partition entry or flags")
-        check(size and not (start % SECTOR or size % SECTOR) and start >= last_end,
-              "Unaligned or overlapping partition")
-        check(name in PROTECTED or start + size <= JOURNAL, "Overlaps Recovery workspace")
-        parts[name] = kind, subtype, start, size
-        last_end = start + size
-    raise ValueError("Missing partition MD5")
-
-
-def verify_esp(blob):
-    """Check the ESP32-C3 image's segment bounds, XOR checksum and appended SHA."""
-    check(len(blob) > 56 and blob[0] == 0xe9 and blob[12:14] == b'\x05\x00' and blob[23] == 1,
-          "Expected hash-appended ESP32-C3 image")
-    pos, checksum = 24, 0xef
-    for _ in range(blob[1]):
-        check(pos + 8 <= len(blob), "Truncated ESP segment")
-        length = int.from_bytes(blob[pos+4:pos+8], "little")
-        pos += 8
-        check(pos + length <= len(blob), "Truncated ESP payload")
-        for byte in memoryview(blob)[pos:pos+length]:
-            checksum ^= byte
-        pos += length
-    end = (pos + 16) & ~15
-    check(end + 32 == len(blob) and blob[end-1] == checksum, "ESP image checksum")
-    check(hashlib.sha256(blob[:end]).digest() == blob[end:], "ESP image SHA-256")
+MAX_DOWNLOAD = 6_000_000  # Also fits clients that interpret MB as decimal.
 
 
 def build(directory):

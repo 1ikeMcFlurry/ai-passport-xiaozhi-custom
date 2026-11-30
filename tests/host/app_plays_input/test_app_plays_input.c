@@ -10,7 +10,7 @@
 
 static bool fake_xz_running, fake_xz_fault;
 static xz_phase_t fake_xz_phase = XZ_READY;
-static unsigned xz_closes, voice_opened_calls, xz_key_count[4];
+static unsigned xz_closes, voice_opened_calls, xz_key_count[UI_PLAY_UP_HOLD+1];
 static bool forced_setup;
 static unsigned setup_button_presses;
 void xiaozhi_begin_setup(void){++setup_button_presses;}
@@ -25,6 +25,16 @@ static unsigned lock_depth(void);
 bool platform_ble_voice_pause(void) { return true; }
 bool platform_ble_voice_resume(void) { return true; }
 void xiaozhi_init(const xz_config_t *c) { (void)c; }
+static unsigned update_checks, update_backs;
+bool xiaozhi_start_update(void) { assert(!lock_depth()); ++update_checks; fake_xz_running=true; return true; }
+bool xiaozhi_switch_setup(void) { assert(!lock_depth()); return fake_xz_running; }
+bool xiaozhi_switch_update(bool check) {
+    assert(!lock_depth());
+    if (!fake_xz_running) return false;
+    if (check) ++update_checks;
+    else ++update_backs;
+    return true;
+}
 bool xiaozhi_start(bool setup) { assert(!lock_depth());forced_setup=setup;fake_xz_running=true;return true; }
 void xiaozhi_service(void) {}
 void xiaozhi_stop(void) { if(fake_xz_running) ++xz_stop_requests; }
@@ -37,6 +47,10 @@ void xiaozhi_interrupt(void) { xz_interrupts++; }
 bool xiaozhi_set_volume(unsigned v) { assert(!lock_depth());volume_changes++;applied_setting=v;return setting_saved; }
 bool xiaozhi_set_natural_interrupt(bool v) { assert(!lock_depth());mode_changes++;applied_setting=v;return setting_saved; }
 void ui_xiaozhi_setting_result(bool saved) { assert(lock_depth());reported_saved=saved; }
+static bool resident_installer;
+static unsigned installer_probes;
+static xz_installer_status_t probe_installer(void *user) { (void)user; assert(!lock_depth()); ++installer_probes; return resident_installer ? XZ_INSTALLER_READY : XZ_INSTALLER_EMPTY; }
+void ui_xiaozhi_set_installer_status(xz_installer_status_t status) { assert(lock_depth()); (void)status; }
 void xiaozhi_avatar(unsigned n) { (void)n; }
 void xiaozhi_snapshot(xz_view_t *view) { memset(view,0,sizeof *view); view->restart_required=fake_xz_fault; view->phase=fake_xz_fault?XZ_ERROR:fake_xz_phase; }
 const companion_portrait_t *companion_avatar(unsigned n) { (void)n; return NULL; }
@@ -44,7 +58,7 @@ void ui_xiaozhi_set_device_settings(unsigned brightness, unsigned sleep_minutes)
 void ui_xiaozhi_open(const xz_view_t *v,const companion_portrait_t *p) { (void)v; (void)p; }
 void ui_xiaozhi_close(void) { xz_closes++; }
 void ui_xiaozhi_update(const xz_view_t *v,const companion_portrait_t *p) { (void)v; (void)p; }
-ui_xz_action_t ui_xiaozhi_key(ui_play_key_t k,unsigned *n) { assert((unsigned)k<4);xz_key_count[k]++;*n=setting_value;return k == UI_PLAY_BACK ? UI_XZ_EXIT : k == UI_PLAY_OK ? next_xz_action : UI_XZ_NONE; }
+ui_xz_action_t ui_xiaozhi_key(ui_play_key_t k,unsigned *n) { assert((unsigned)k<=UI_PLAY_UP_HOLD);xz_key_count[k]++;*n=setting_value;return k == UI_PLAY_BACK ? UI_XZ_EXIT : k == UI_PLAY_OK || k == UI_PLAY_UP_HOLD ? next_xz_action : UI_XZ_NONE; }
 
 struct fake_queue { unsigned capacity, item_size, count; unsigned char data[16 * sizeof(play_event_t)]; };
 static uint64_t fake_ms;
@@ -206,7 +220,7 @@ static hal_identity_t fake_identity = {.api = &identity_api};
 static void reset_app(void) {
     next_xz_action=UI_XZ_NONE;xz_interrupts=volume_changes=mode_changes=0;setting_saved=true;reported_saved=false;
     fake_xz_running=fake_xz_fault=false; xz_closes=0; xz_restart=xz_leaving=false;
-    fake_xz_phase=XZ_READY; resume_setup_after_sleep=false;
+    fake_xz_phase=XZ_READY; resume_setup_after_sleep=false; xz_update_next=false; update_checks=update_backs=0;
     xz_stop_requests=0;voice_check_deadline=0;voice_check_return_home=false;atomic_store(&voice_check_pending,false);
     if (queue) { vQueueDelete(queue); queue = NULL; }
     C = (app_plays_config_t){0};
@@ -718,6 +732,46 @@ static void dedicated_voice_home(void) {
     key(fake_ms,2,HAL_BTN_PRESS);assert(!explicit_restarts);
     key(fake_ms+30,2,HAL_BTN_RELEASE);assert(explicit_restarts==1);
 }
+static void menu_update_releases_voice_and_returns(void) {
+    reset_app();
+    assert(launch(UI_PLAY_XIAOZHI)); pump();
+    assert(fake_xz_running && !update_checks);
+    setting_key(UI_XZ_UPDATE, 0);
+    assert(!xz_stop_requests && !xz_update_next && !xz_restart && update_checks==1);
+    setting_key(UI_XZ_UPDATE, 0);
+    assert(update_checks==2 && !xz_stop_requests);
+    setting_key(UI_XZ_UPDATE_BACK, 0);
+    assert(fake_xz_running && update_backs==1 && !xz_stop_requests && !xz_restart);
+    setting_key(UI_XZ_WIFI, 0);
+    assert(fake_xz_running && !xz_stop_requests && !xz_restart);
+    setting_key(UI_XZ_CANCEL_SETUP, 0);
+    assert(fake_xz_running && update_backs==2 && !xz_stop_requests && !xz_restart && !xz_setup);
+    fake_xz_running=false;
+    setting_key(UI_XZ_UPDATE, 0);steps(2);
+    assert(fake_xz_running && update_checks==3 && !xz_update_next);
+    fake_xz_phase=XZ_UPDATE_RESULT;assert(!app_plays_voice_busy());
+    assert(!app_plays_prepare_sleep());steps(1);
+    assert(xz_stop_requests && xz_restart && xz_update_next);
+    fake_xz_running=false;steps(1);assert(play_sleep_frozen(&sleep_gate));
+    app_plays_cancel_sleep();pump();
+    assert(fake_xz_running && update_checks==4 && !xz_restart && !forced_setup);
+}
+static void mobile_installer_entry(void) {
+    reset_app();C.restart_device=restart_device;C.installer_status=probe_installer;
+    explicit_restarts=0;installer_probes=0;assert(launch(UI_PLAY_XIAOZHI));pump();
+    for(unsigned installed=0;installed<2;++installed) {
+        resident_installer=installed;setting_key(UI_XZ_CHECK_INSTALLER,0);
+#if XZ_INSTALLER_ENTRY_ENABLED
+        assert(installer_status==(installed ? XZ_INSTALLER_READY : XZ_INSTALLER_EMPTY) && !explicit_restarts);
+#else
+        assert(!installer_probes && !explicit_restarts);
+#endif
+        setting_key(UI_XZ_ENTER_INSTALLER,0); // An OK release cannot trigger the boot gesture.
+        key(fake_ms+400,0,HAL_BTN_PRESS);assert(!explicit_restarts);
+        key(fake_ms+900,0,HAL_BTN_LONG);assert(explicit_restarts==(XZ_INSTALLER_ENTRY_ENABLED ? installed : 0));
+        key(fake_ms+50,0,HAL_BTN_RELEASE);
+    }
+}
 static void boot_starts_normal_voice_flow(void) {
     reset_app();platform_lvgl_lock(1);ui_plays_close();platform_lvgl_unlock();
     C.voice_opened=boot_voice_opened;voice_opened_calls=0;forced_setup=true;
@@ -776,6 +830,8 @@ int main(int argc, char **argv) {
         {"setup_sleeps_and_reopens", setup_sleeps_and_reopens},
         {"bounded_serial_voice_check", bounded_serial_voice_check},
         {"dedicated_voice_home", dedicated_voice_home},
+        {"menu_update_releases_voice_and_returns", menu_update_releases_voice_and_returns},
+        {"mobile_installer_entry", mobile_installer_entry},
         {"voice_settings_and_button_interruption", voice_settings_and_button_interruption},
         {"voice_navigation_fires_on_press_and_release", voice_navigation_fires_on_press_and_release},
         {"idle_has_no_background_audio_or_draw", idle_has_no_background_audio_or_draw},

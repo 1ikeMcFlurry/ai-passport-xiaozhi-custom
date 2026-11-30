@@ -2,6 +2,7 @@
 #include "hal/hal_audio.h"
 #include "hal/hal_button.h"
 #include "hal/hal_identity.h"
+#include "xz_installer_status.h"
 #include <stdbool.h>
 
 typedef struct {
@@ -26,6 +27,8 @@ typedef struct {
     bool voice_home;
     // Explicit user recovery from a non-recoverable device error, outside LVGL.
     void (*restart_device)(void *user);
+    // Read-only probe performed when opening the mobile installer guide.
+    xz_installer_status_t (*installer_status)(void *user);
     void *user;
     // The Wi-Fi form calls this on a scan or submission before starting I/O.
     bool (*portal_activity)(void);

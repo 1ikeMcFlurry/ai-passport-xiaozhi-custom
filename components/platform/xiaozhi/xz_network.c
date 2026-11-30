@@ -2,10 +2,12 @@
 #include "xz_cloud_cache.h"
 #include "xz_portal.h"
 #include "xz_wifi_profiles.h"
+#include "xz_update_probe.h"
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
+#include "xz_codec_memory.h"
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
 #include "esp_mac.h"
@@ -39,6 +41,8 @@ static bool wifi_inited, net_started, sntp_started;
 // Only the voice worker updates it after a verified successful connection.
 static wifi_ap_record_t recent_ap;
 static atomic_bool got_ip, credentials_ready, wifi_connecting, connect_failed;
+// A phone can leave without submitting. Each associated phone owns its own bit.
+static atomic_uint portal_clients;
 static atomic_bool disconnect_waiting, disconnect_received, wifi_attempt_issued;
 static atomic_uint disconnect_events;
 static atomic_int failure_reason;
@@ -111,11 +115,15 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
   // Log only association IDs/reasons, never phone identifiers or credentials.
   if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
     const wifi_event_ap_staconnected_t *event = data;
+    if (event && event->aid >= 1 && event->aid <= 16)
+      atomic_fetch_or(&portal_clients, 1u << (event->aid - 1));
     if (event) ESP_LOGI("xiaozhi", "setup phone joined aid=%u", event->aid);
     return;
   }
   if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
     const wifi_event_ap_stadisconnected_t *event = data;
+    if (event && event->aid >= 1 && event->aid <= 16)
+      atomic_fetch_and(&portal_clients, ~(1u << (event->aid - 1)));
     if (event) ESP_LOGI("xiaozhi", "setup phone left aid=%u reason=%u", event->aid, event->reason);
     return;
   }
@@ -128,7 +136,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_current_link()) {
       atomic_store(&connect_failed, false);
       atomic_store(&failure_reason, 0);
-      atomic_store(&got_ip, true);
+      if (!atomic_exchange(&got_ip, true)) xz_update_dns_warm();
     }
   }
   if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -387,8 +395,7 @@ static esp_err_t portal_status(httpd_req_t *r) {
   return httpd_resp_sendstr(r, body);
 }
 #ifdef PASSPORT_MINIAPP
-/* Recovery owns netcfg. Import only as a fallback and save into our own NVS
- * only after a successful connection, just like a legacy driver profile. */
+/* Recovery owns netcfg. Import as a fallback when the play has no profiles. */
 static void recovery_wifi_profile(xz_wifi_profiles_t *profiles) {
   nvs_handle_t h;
   if (nvs_flash_init_partition("netcfg") != ESP_OK ||
@@ -401,6 +408,34 @@ static void recovery_wifi_profile(xz_wifi_profiles_t *profiles) {
     xz_wifi_profiles_remember(profiles, (const uint8_t *)ssid, ssid_size - 1, password);
   nvs_close(h);
   memset(password, 0, sizeof(password));
+}
+
+/* The protocol-4 installer reads these two strings. Publish a new SSID only
+ * after its password is durable, even if power is lost between two NVS writes. */
+static void remember_installer_wifi(const xz_wifi_profile_t *profile, bool only_if_empty) {
+  nvs_handle_t h;
+  if (nvs_flash_init_partition("netcfg") != ESP_OK ||
+      nvs_open_from_partition("netcfg", "wifi", NVS_READWRITE, &h) != ESP_OK)
+    return;
+  char ssid[33] = {0}, old_ssid[33] = {0}, old_password[65] = {0};
+  memcpy(ssid, profile->ssid, profile->ssid_len);
+  size_t name_size = sizeof old_ssid, pass_size = sizeof old_password;
+  esp_err_t name = nvs_get_str(h, "ssid", old_ssid, &name_size);
+  esp_err_t pass = nvs_get_str(h, "password", old_password, &pass_size);
+  if ((name != ESP_OK && name != ESP_ERR_NVS_NOT_FOUND) ||
+      (pass != ESP_OK && pass != ESP_ERR_NVS_NOT_FOUND)) goto done;
+  if (only_if_empty && name == ESP_OK && old_ssid[0] && pass == ESP_OK) goto done;
+  bool different_ssid = name != ESP_OK || strcmp(ssid, old_ssid);
+  if (pass != ESP_OK || strcmp(profile->password, old_password)) {
+    if (different_ssid && name == ESP_OK && old_ssid[0] &&
+        (nvs_erase_key(h, "ssid") != ESP_OK || nvs_commit(h) != ESP_OK)) goto done;
+    if (nvs_set_str(h, "password", profile->password) != ESP_OK || nvs_commit(h) != ESP_OK)
+      goto done;
+  }
+  if (different_ssid && nvs_set_str(h, "ssid", ssid) == ESP_OK) nvs_commit(h);
+done:
+  nvs_close(h);
+  memset(old_password, 0, sizeof old_password);
 }
 #endif
 static void load_wifi_profiles(xz_wifi_profiles_t *profiles) {
@@ -424,6 +459,11 @@ static void load_wifi_profiles(xz_wifi_profiles_t *profiles) {
   }
   memset(blob, 0, sizeof blob);
   nvs_close(h);
+#ifdef PASSPORT_MINIAPP
+  // Earlier plays kept successful profiles only in their own NVS. Seed an empty
+  // installer on first load, even if the user enters it before DHCP completes.
+  if (ok && profiles->count) remember_installer_wifi(&profiles->items[0], true);
+#endif
 driver_profile:
   if (!profiles->count) {
     /* Older firmware may have used the SDK's own persisted station config.
@@ -464,14 +504,21 @@ static bool save_wifi_profile(xz_wifi_profiles_t *profiles,
                      nvs_commit(h) == ESP_OK);
   memset(blob, 0, sizeof blob); memset(old, 0, sizeof old);
   nvs_close(h);
-  if (ok) *profiles = next;
+  if (ok) {
+    *profiles = next;
+#ifdef PASSPORT_MINIAPP
+    remember_installer_wifi(&next.items[0], false);
+#endif
+  }
   memset(&next, 0, sizeof next);
   return ok;
 }
 
-// Association/authentication and DHCP get a realistic window, with a total cap.
+// Manual provisioning gets a full association/DHCP window. Automatic selection
+// budgets each saved network separately so an absent one cannot starve the rest.
 #define XZ_WIFI_AUTO_BUDGET_MS 20000
 #define XZ_WIFI_ATTEMPT_MS 10000
+#define XZ_WIFI_PROBE_MS 3500
 #define XZ_WIFI_DISCONNECT_MS 1000
 static int64_t wifi_now_ms(void) { return esp_timer_get_time() / 1000; }
 static bool wifi_quiesce(atomic_bool *cancel, int64_t deadline) {
@@ -537,17 +584,27 @@ static bool connect_wifi(const wifi_config_t *config, atomic_bool *cancel, int64
   if (!ok) { atomic_store(&connect_failed, true); atomic_store(&wifi_connecting, false); }
   return ok;
 }
-static bool try_saved(const xz_wifi_profile_t *p, atomic_bool *cancel,
-                       int64_t deadline, wifi_config_t *connected) {
+static void profile_config(const xz_wifi_profile_t *p, wifi_config_t *connected) {
   memset(connected, 0, sizeof *connected);
   memcpy(connected->sta.ssid, p->ssid, p->ssid_len);
   memcpy(connected->sta.password, p->password, strlen(p->password));
-  if (!connect_wifi(connected, cancel, deadline)) return false;
-  int64_t until = wifi_now_ms() + XZ_WIFI_ATTEMPT_MS;
-  if (until > deadline) until = deadline;
-  while (!atomic_load(cancel) && !atomic_load(&got_ip) &&
-         wifi_now_ms() < until)
+}
+static bool try_saved(const xz_wifi_profile_t *p, atomic_bool *cancel,
+                      bool has_alternatives, wifi_config_t *connected) {
+  profile_config(p, connected);
+  if (!connect_wifi(connected, cancel, wifi_now_ms() + XZ_WIFI_ATTEMPT_MS)) return false;
+  int64_t start = wifi_now_ms();
+  int64_t full_deadline = start + XZ_WIFI_ATTEMPT_MS;
+  int64_t until = has_alternatives ? start + XZ_WIFI_PROBE_MS : full_deadline;
+  while (!atomic_load(cancel) && !atomic_load(&got_ip)) {
+    if (wifi_now_ms() >= until) {
+      // A real association can take several seconds to obtain an IP. A late
+      // disconnect from a previous attempt must not cancel the new DHCP.
+      if (until == full_deadline || !wifi_current_link()) break;
+      until = full_deadline;
+    }
     vTaskDelay(pdMS_TO_TICKS(50));
+  }
   bool connected_ok = atomic_load(&got_ip) && !atomic_load(cancel) && wifi_current_link();
   if (connected_ok) {
     memset(&recent_ap, 0, sizeof recent_ap);
@@ -557,14 +614,14 @@ static bool try_saved(const xz_wifi_profile_t *p, atomic_bool *cancel,
 }
 static bool auto_wifi(xz_wifi_profiles_t *profiles, atomic_bool *cancel,
                        xz_status_fn status, wifi_config_t *connected) {
-  const int64_t deadline = wifi_now_ms() + XZ_WIFI_AUTO_BUDGET_MS;
   status(XZ_WIFI, "正在连接已保存的 Wi-Fi");
   /* The last successful profile is authoritative; a phone-style scan can miss
    * hidden/temporarily absent beacons and must never gate reconnect. */
   if (profiles->count && !atomic_load(cancel) &&
-      try_saved(&profiles->items[0], cancel, deadline, connected)) return true;
+      try_saved(&profiles->items[0], cancel, profiles->count > 1, connected)) return true;
   int8_t signals[XZ_WIFI_PROFILE_MAX]; memset(signals, INT8_MIN, sizeof signals);
-  if (!atomic_load(cancel) && wifi_now_ms() < deadline && wifi_quiesce(cancel, deadline)) {
+  if (profiles->count > 1 && !atomic_load(cancel) &&
+      wifi_quiesce(cancel, wifi_now_ms() + XZ_WIFI_DISCONNECT_MS + 100)) {
     wifi_scan_config_t scan = {.show_hidden=false, .scan_type=WIFI_SCAN_TYPE_ACTIVE,
                               .scan_time.active={.min=50,.max=100}};
     if (esp_wifi_scan_start(&scan, true) == ESP_OK) {
@@ -587,10 +644,10 @@ static bool auto_wifi(xz_wifi_profiles_t *profiles, atomic_bool *cancel,
   /* Try non-visible saved profiles too if scan failed/empty, after visible ones. */
   for (unsigned j=1; j<profiles->count; j++)
     if (signals[j] == INT8_MIN) order[count++] = j;
-  for (size_t i=0; i<count && !atomic_load(cancel) && wifi_now_ms()<deadline; i++) {
-    if (try_saved(&profiles->items[order[i]], cancel, deadline, connected)) return true;
+  for (size_t i=0; i<count && !atomic_load(cancel); i++) {
+    if (try_saved(&profiles->items[order[i]], cancel, i+1 < count, connected)) return true;
   }
-  wifi_quiesce(cancel, deadline);
+  wifi_quiesce(cancel, wifi_now_ms() + XZ_WIFI_DISCONNECT_MS + 100);
   memset(connected, 0, sizeof *connected);
   return false;
 }
@@ -640,7 +697,7 @@ bool xz_wifi_open(bool setup, atomic_bool *cancel, xz_status_fn status,
   load_wifi_profiles(&profiles);
   // Includes legacy SDK credentials. An explicit reconfiguration or a wake
   // back into a previous portal goes straight through to the existing form.
-  if (!setup && !profiles.count && !xz_wait_for_setup(cancel, status)) return false;
+  if (!setup && !profiles.count && (!hotspot || !xz_wait_for_setup(cancel, status))) return false;
   /* Read any SDK-persisted profile before switching future writes to RAM. */
   if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK) {
     memset(&profiles, 0, sizeof profiles);
@@ -676,7 +733,7 @@ bool xz_wifi_open(bool setup, atomic_bool *cancel, xz_status_fn status,
     wifi_quiesce(cancel, wifi_now_ms() + XZ_WIFI_DISCONNECT_MS);
     status(XZ_SETUP, "网络信息保存失败，请重新配网");
   }
-  if (atomic_load(cancel)) {
+  if (!hotspot || atomic_load(cancel)) {
     memset(&profiles, 0, sizeof profiles); return false;
   }
   {
@@ -697,6 +754,7 @@ bool xz_wifi_open(bool setup, atomic_bool *cancel, xz_status_fn status,
     ac.ap.max_connection = 2;
     ac.ap.authmode = WIFI_AUTH_OPEN;
     ac.ap.channel = 1;
+    atomic_store(&portal_clients, 0);
     if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK ||
         esp_wifi_set_config(WIFI_IF_AP, &ac) != ESP_OK)
       return false;
@@ -735,18 +793,38 @@ bool xz_wifi_open(bool setup, atomic_bool *cancel, xz_status_fn status,
         httpd_register_uri_handler(http, &outcome) != ESP_OK ||
         httpd_register_err_handler(http, HTTPD_404_NOT_FOUND, portal_redirect) != ESP_OK)
       return false;
-    status(XZ_SETUP, !setup && profiles.count ? "未连上，请重新配网" : "");
   }
+  bool show_portal = setup || !profiles.count;
+  bool manual_submission = false;
+  status(show_portal ? XZ_SETUP : XZ_RECONNECT_WIFI,
+         show_portal ? "" : "正在尝试已保存的网络");
   int64_t attempt_deadline = 0, success_until = 0;
+  int64_t retry_at = wifi_now_ms() + 5000;
+  unsigned next_saved = 0;
+  bool automatic_attempt = false;
   bool trying = false;
-  // A phone may leave and rejoin while the card is awake. The device's saved
-  // idle policy still cancels this worker for sleep; there is no AP-only timer.
   while (!atomic_load(cancel)) {
     portal_dns_poll();
     portal_scan_poll();
+    bool phone_connected = atomic_load(&portal_clients) != 0;
+    if (automatic_attempt && phone_connected) {
+      wifi_quiesce(cancel, wifi_now_ms() + XZ_WIFI_DISCONNECT_MS + 100);
+      memset(&config, 0, sizeof config);
+      trying = automatic_attempt = false;
+    }
+    // If a phone merely visits and leaves, return to saved-network retries.
+    // Once credentials are submitted, keep the result available to the phone.
+    if (!setup && profiles.count && !manual_submission && !success_until &&
+        show_portal != phone_connected) {
+      show_portal = phone_connected;
+      status(show_portal ? XZ_SETUP : XZ_RECONNECT_WIFI,
+             show_portal ? "" : "正在尝试已保存的网络");
+      if (!show_portal) retry_at = wifi_now_ms() + 5000;
+    }
     if (!trying && !success_until && atomic_load(&credentials_ready) &&
         xSemaphoreTake(credential_guard, 0) == pdTRUE) {
       config = pending;
+      manual_submission = true;
       memset(&pending, 0, sizeof pending);
       atomic_store(&credentials_ready, false);
       atomic_store(&wifi_connecting, true); // Lock scans/POST before releasing guard.
@@ -755,6 +833,14 @@ bool xz_wifi_open(bool setup, atomic_bool *cancel, xz_status_fn status,
       attempt_deadline = wifi_now_ms() + XZ_WIFI_AUTO_BUDGET_MS;
       if (!connect_wifi(&config, cancel, attempt_deadline)) atomic_store(&connect_failed, true);
       status(XZ_WIFI, "正在连接 Wi-Fi");
+    } else if (!trying && !success_until && !setup && profiles.count &&
+               !manual_submission && !phone_connected && !atomic_load(&credentials_ready) &&
+               wifi_now_ms() >= retry_at) {
+      profile_config(&profiles.items[next_saved], &config);
+      next_saved = (next_saved + 1) % profiles.count;
+      attempt_deadline = wifi_now_ms() + XZ_WIFI_ATTEMPT_MS;
+      trying = automatic_attempt = connect_wifi(&config, cancel, attempt_deadline);
+      retry_at = wifi_now_ms() + 5000;
     }
     if (trying && atomic_load(&got_ip) && wifi_current_link()) {
       trying = false;
@@ -762,7 +848,7 @@ bool xz_wifi_open(bool setup, atomic_bool *cancel, xz_status_fn status,
       memset(&config, 0, sizeof config);
       if (saved) {
         portal_outcome_set(PORTAL_CONNECTED, PORTAL_NONE);
-        success_until = wifi_now_ms() + 4000;
+        success_until = wifi_now_ms() + (automatic_attempt ? 0 : 4000);
         status(XZ_WIFI, "Wi-Fi 已连接并保存");
       } else {
         /* Keep AP and the old profile list available for another submission. */
@@ -770,14 +856,18 @@ bool xz_wifi_open(bool setup, atomic_bool *cancel, xz_status_fn status,
         portal_outcome_set(PORTAL_FAILED, PORTAL_SAVE_FAILED);
         status(XZ_SETUP, "网络信息保存失败，请重试");
       }
+      automatic_attempt = false;
     }
     if (trying && wifi_now_ms() >= attempt_deadline) {
       portal_error_t error = wifi_failure();
       wifi_quiesce(cancel, attempt_deadline);
       trying = false;
       memset(&config, 0, sizeof config);
-      portal_outcome_set(PORTAL_FAILED, error);
-      status(XZ_SETUP, "连接失败，请检查网络和密码后重试");
+      if (!automatic_attempt) {
+        portal_outcome_set(PORTAL_FAILED, error);
+        status(XZ_SETUP, "连接失败，请检查网络和密码后重试");
+      }
+      automatic_attempt = false;
     }
     if (success_until && (!atomic_load(&got_ip) || !wifi_current_link())) {
       success_until = 0;
@@ -816,6 +906,13 @@ bool xz_wifi_online(void) {
 }
 void xz_wifi_idle_power(bool idle) {
   if (net_started) (void)esp_wifi_set_ps(idle ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+}
+void xz_wifi_standby_reconnect(void) {
+  // The voice worker owns STA here. A disconnect event authorizes one retry.
+  // While DHCP or association is still pending, leave that attempt in flight.
+  if (!net_started || ap || atomic_load(&disconnect_waiting) ||
+      !atomic_exchange(&connect_failed, false)) return;
+  if (esp_wifi_connect() != ESP_OK) atomic_store(&connect_failed, true);
 }
 void xz_wifi_close(void) {
   atomic_store(&wifi_connecting,false);
@@ -923,11 +1020,13 @@ static cJSON *cloud_request(const char *payload) {
   esp_http_client_set_header(h, "Accept-Language", "zh-CN");
   esp_http_client_set_header(h, "User-Agent", "ai-passport/" XZ_CONSOLE_VERSION);
   esp_http_client_set_post_field(h, payload, strlen(payload));
+  bool loan = xz_codec_memory_loan_begin();
   esp_err_t e = esp_http_client_perform(h);
   int code = esp_http_client_get_status_code(h);
   int tls_error=0,tls_flags=0;
   esp_err_t tls_status=esp_http_client_get_and_clear_last_tls_error(h,&tls_error,&tls_flags);
   esp_http_client_cleanup(h);
+  if (loan && !xz_codec_memory_loan_end()) e = ESP_ERR_NO_MEM;
   cJSON *root =
       e == ESP_OK && code == 200 && !r.overflow ? cJSON_Parse(r.body) : NULL;
   if (!root) {
@@ -967,24 +1066,29 @@ static const char *cloud_failure_text(void) {
   default:return "Wi-Fi 配置已保存\n无法连接小智，请重试";
   }
 }
-bool xz_cloud_time_ready(atomic_bool *cancel, xz_status_fn status) {
+static bool wait_cloud_clock(atomic_bool *cancel, unsigned polls) {
   // Certificate validity requires real wall time. Never disable TLS
   // verification.
   if (time(NULL) < 1735689600) {
-    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_init();
-    sntp_started = true;
-    for (int i = 0; i < 150 && !atomic_load(cancel) && time(NULL) < 1735689600;
+    if (!sntp_started) {
+      esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+      esp_sntp_setservername(0, "pool.ntp.org");
+      esp_sntp_init();
+      sntp_started = true;
+    }
+    for (unsigned i = 0; i < polls && !atomic_load(cancel) && time(NULL) < 1735689600;
          i++)
       vTaskDelay(pdMS_TO_TICKS(100));
-    if (atomic_load(cancel)) return false;
-    if (time(NULL) < 1735689600) {
-      status(XZ_ERROR, "时间未校准\nWi-Fi 已保存，请重试");
-      return false;
-    }
   }
-  return !atomic_load(cancel);
+  return !atomic_load(cancel) && time(NULL) >= 1735689600;
+}
+bool xz_cloud_time_ready(atomic_bool *cancel, xz_status_fn status) {
+  bool ready = wait_cloud_clock(cancel, 150);
+  if (!ready && !atomic_load(cancel)) status(XZ_ERROR, "时间未校准\nWi-Fi 已保存，请重试");
+  return ready;
+}
+bool xz_update_time_ready(atomic_bool *cancel) {
+  return wait_cloud_clock(cancel, 15);
 }
 static cJSON *request_device_report(void) {
   char mac[18], uuid[37], payload[640];
