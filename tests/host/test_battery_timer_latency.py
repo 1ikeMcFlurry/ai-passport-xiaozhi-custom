@@ -29,6 +29,7 @@ static battery_filter_t s_batt_f;
 static void *s_batt=&s_batt_f;
 static int hal_battery_read_soc(void*p){assert(p==s_batt);return sensor_soc;}
 static void platform_clicker_set_battery(int p){assert(p==80);}
+static void xiaozhi_set_battery(int p){assert(p==80);}
 static int xz_shown_pct;
 static void ui_xiaozhi_set_battery(int pct,int level){assert(level==5);xz_shown_pct=pct;}
 static void ui_profile_set_battery(int pct,int level){assert(level==5);shown_pct=pct;render_calls++;}

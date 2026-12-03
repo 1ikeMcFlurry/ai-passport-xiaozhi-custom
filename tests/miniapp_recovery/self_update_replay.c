@@ -6,7 +6,7 @@ enum { FLASH=0x800000 };
 static uint8_t *flash, *base, *image, *manifest;
 static size_t bytes, json_size, cut;
 static esp_partition_t parts[32];
-static unsigned count, pass, fail_at_pass, writes, fail_on_write, corrupt_after;
+static unsigned count, pass, fail_at_pass, writes, fail_on_write, corrupt_after, erased_sectors;
 static bool bad_flash_verify, changed_in_flight;
 static const char *local_version, *next_version;
 struct http {const uint8_t *data; size_t n,at; bool firmware;};
@@ -30,7 +30,7 @@ esp_err_t esp_flash_write(void *unused,const void *src,size_t at,size_t n){
 esp_err_t esp_flash_erase_region(void *unused,size_t at,size_t n){
     (void)unused;assert(!(at%4096)&&!(n%4096)&&at+n<=FLASH);memset(flash+at,255,n);return ESP_OK;
 }
-esp_err_t esp_partition_erase_range(const esp_partition_t *p,size_t at,size_t n){assert(at+n<=p->size);return esp_flash_erase_region(NULL,p->address+at,n);}
+esp_err_t esp_partition_erase_range(const esp_partition_t *p,size_t at,size_t n){assert(at+n<=p->size);erased_sectors+=n/4096;return esp_flash_erase_region(NULL,p->address+at,n);}
 esp_err_t esp_partition_read(const esp_partition_t *p,size_t at,void *out,size_t n){assert(at+n<=p->size);return esp_flash_read(NULL,out,p->address+at,n);}
 esp_err_t esp_partition_write(const esp_partition_t *p,size_t at,const void *src,size_t n){
     assert(at+n<=p->size);if(++writes==fail_on_write)return ESP_FAIL;
@@ -45,15 +45,17 @@ uint32_t esp_rom_crc32_le(uint32_t seed,const uint8_t *p,size_t n){
 }
 static bool header_cached_body, chunked_manifest, chunked_firmware;
 int64_t esp_timer_get_time(void){static int64_t clock;return ++clock;}
-esp_http_client_handle_t ota_http_open(const char *url,int64_t *length){
+esp_http_client_handle_t ota_http_open_sized(const char *url,int64_t *length,int buffer_size){
+    assert(buffer_size>=2048);
     bool fw=!strcmp(url,OTA_SITE OTA_DOWNLOAD_PATH);assert(fw||!strcmp(url,OTA_SITE OTA_PROJECT_PATH));
     if(fw)pass++;stream=(struct http){fw?image:manifest,fw?bytes:json_size,0,fw};
     *length=(fw?chunked_firmware:chunked_manifest)?0:stream.n;return &stream;
 }
+esp_http_client_handle_t ota_http_open(const char *url,int64_t *length){return ota_http_open_sized(url,length,2048);}
 bool ota_http_exact(esp_http_client_handle_t c,void *data,size_t n,const atomic_bool *cancel){
     (void)cancel;if(c->at+n>c->n || (pass==fail_at_pass&&c->at+n>cut))return false;
     memcpy(data,c->data+c->at,n);
-    if(changed_in_flight&&pass==2&&c->at==0x20000)((uint8_t*)data)[0]^=0x40;
+    if(changed_in_flight&&pass==1&&c->at==0x20000)((uint8_t*)data)[0]^=0x40;
     c->at+=n;return true;
 }
 int esp_http_client_read(esp_http_client_handle_t c,char *p,int n){
@@ -64,7 +66,7 @@ bool esp_http_client_is_complete_data_received(esp_http_client_handle_t c){retur
 void esp_http_client_cleanup(esp_http_client_handle_t c){(void)c;}
 void ui_min_show(const char *s,unsigned percent){assert(s&&percent<=100);}
 static void reset(void){
-    memcpy(flash,base,FLASH);pass=fail_at_pass=writes=fail_on_write=corrupt_after=0;cut=0;bad_flash_verify=changed_in_flight=false;
+    memcpy(flash,base,FLASH);pass=fail_at_pass=writes=fail_on_write=corrupt_after=erased_sectors=0;cut=0;bad_flash_verify=changed_in_flight=false;
 }
 static bool payload(const char *s){return !strcmp(s,"factory")||!strcmp(s,"petart")||!strcmp(s,"companion")||!strcmp(s,"imgava");}
 static void untouched(void){
@@ -112,8 +114,8 @@ int main(int argc,char **argv){
         if(scenario==1)offer.sha256[1]^=1;
         if(scenario==2)image[OTA_TABLE_OFFSET+10]^=1;
         if(scenario==3)image[OTA_APP_OFFSET+80]='X';
-        if(scenario==4){fail_at_pass=2;cut=0x1000;}
-        if(scenario==5){fail_at_pass=2;cut=0x85000;}
+        if(scenario==4){fail_at_pass=1;cut=0x1000;}
+        if(scenario==5){fail_at_pass=1;cut=0x85000;}
         if(scenario==6)fail_on_write=3;
         if(scenario==7)corrupt_after=15;
         if(scenario==8)changed_in_flight=true;
@@ -123,7 +125,11 @@ int main(int argc,char **argv){
         if(scenario==11)corrupt=OTA_APP_OFFSET+28;
         if(scenario==12)corrupt=digest_at+31;
         if(corrupt){image[corrupt]^=1;SHA_SUM(image,bytes,offer.sha256);}
-        assert(!ota_apply(&r,&offer));assert(ota_dirty(&dirty)==ESP_OK && dirty==(scenario>=5&&scenario<=9));
+        // One download: anything rejected before the first changed block leaves
+        // the card untouched; later failures keep the journal dirty for retry.
+        // A bad segment body is found by the ESP checksum at the end of the app.
+        bool late=scenario==1||(scenario>=5&&scenario<=10)||scenario==12;
+        assert(!ota_apply(&r,&offer));assert(ota_dirty(&dirty)==ESP_OK && dirty==late);
         untouched();assert(ota_pending(&pending));
         if(!dirty)assert(!writes && !memcmp(flash+OTA_APP_OFFSET,base+OTA_APP_OFFSET,0x10000));
         if(scenario==2)image[OTA_TABLE_OFFSET+10]^=1;
@@ -134,10 +140,20 @@ int main(int argc,char **argv){
         assert(ota_apply(&pending,&offer));assert(ota_finish()==ESP_OK&&!ota_pending(&r));untouched();
         chunked_firmware=false;
         for(unsigned i=0;i<count;i++)if(payload(parts[i].label)){esp_partition_t *p=&parts[i];
-            size_t n=p->address+p->size>bytes?bytes-p->address:p->size;assert(!memcmp(flash+p->address,image+p->address,n));}
+            size_t n=p->address+p->size>bytes?bytes-p->address:p->size;assert(!memcmp(flash+p->address,image+p->address,n));
+            for(size_t k=n;k<p->size;k++)assert(flash[p->address+k]==0xff);}
     }
+    // A retry or reinstall of the same image downloads once and writes nothing.
+    {ota_request_t r=arm();writes=erased_sectors=0;assert(ota_apply(&r,&offer));
+     bool dirty=true;assert(ota_dirty(&dirty)==ESP_OK&&!dirty&&!writes&&!erased_sectors);assert(ota_finish()==ESP_OK);untouched();}
+    // A few changed sectors are rewritten alone; the rest of the card is kept.
+    {const size_t spots[]={OTA_APP_OFFSET+0x23456,OTA_APP_OFFSET+0x23f00,OTA_APP_OFFSET+0x90000};
+     for(unsigned i=0;i<3;i++)flash[spots[i]]^=0x5a;
+     ota_request_t r=arm();writes=erased_sectors=0;assert(ota_apply(&r,&offer));
+     assert(erased_sectors==2&&writes<=2);assert(ota_finish()==ESP_OK);untouched();
+     assert(!memcmp(flash+OTA_APP_OFFSET,image+OTA_APP_OFFSET,bytes-OTA_APP_OFFSET));}
     int order;assert(ota_version_compare("2.1.0-xiaozhi.100","2.1.0-xiaozhi.99",&order)&&order>0);
     assert(!ota_version_compare("2.1.0-xiaozhi.4294967296",next_version,&order));
-    puts("PASS: real image, 13 interruption/corruption cases, durable retry after each, full resource readback and protected configuration.");
+    puts("PASS: real image, 13 interruption/corruption cases, durable retry after each, single download that skips unchanged sectors, full resource readback and protected configuration.");
     free(flash);free(base);free(image);free(manifest);return 0;
 }

@@ -60,13 +60,13 @@ static void vTaskDelay(int ticks)
     assert(ticks>0 && !outstanding);
     if (self_update) {
         static unsigned phase;
-        const char *next[]={"OTA VERIFY","OTA WRITE","OTA RETRY","OTA UNCHANGED","DONE"};
-        const guide_row_t *labels[]={&row_ota_wifi,&row_ota_verify,&row_ota_write,&row_ota_retry,&row_ota_unchanged,&row_done};
+        const char *next[]={"OTA WRITE","OTA RETRY","OTA UNCHANGED","DONE"};
+        const guide_row_t *labels[]={&row_ota_wifi,&row_ota_write,&row_ota_retry,&row_ota_unchanged,&row_done};
         expect_row(20,&row_ota_title,INK); expect_row(65,&row_ota_project,INK);
         expect_row(141,labels[phase],ACCENT);
-        if (phase==1 || phase==2) assert(screen[187][119]==lcd_color(ACCENT,3)&&screen[187][120]!=lcd_color(ACCENT,3));
-        if (phase==3) expect_row(225,&row_ota_rescue,INK);
-        if (phase==5) longjmp(done,1);
+        if (phase==1) assert(screen[187][119]==lcd_color(ACCENT,3)&&screen[187][120]!=lcd_color(ACCENT,3));
+        if (phase==2) expect_row(225,&row_ota_rescue,INK);
+        if (phase==4) longjmp(done,1);
         ui_min_show(next[phase++],50);
         return;
     }

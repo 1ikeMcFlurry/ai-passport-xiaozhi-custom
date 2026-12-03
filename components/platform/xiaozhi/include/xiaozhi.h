@@ -77,6 +77,8 @@ bool xiaozhi_set_natural_interrupt(bool enabled);
 bool xiaozhi_set_volume(unsigned volume);
 void xiaozhi_avatar(unsigned index);
 void xiaozhi_snapshot(xz_view_t *view);
+// Latest fuel-gauge percentage, used to refuse updates on a low battery.
+void xiaozhi_set_battery(int percent);
 typedef struct {
   unsigned frames16, avg16_us, peak16_us, frames24, avg24_us, peak24_us;
   unsigned cpu_mhz, stack_free;

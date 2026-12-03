@@ -1990,6 +1990,7 @@ static bool battery_sample(void) {
     int pct = battery_percent(&s_batt_f);
     int lvl = battery_level(&s_batt_f);
     platform_clicker_set_battery(pct);
+    xiaozhi_set_battery(pct);
 #if PERIPH_DISPLAY
     // SDK timeout0 means an infinite wait. This callback runs on esp_timer's
     // high-priority task; waiting through a full LVGL render boosts that task
