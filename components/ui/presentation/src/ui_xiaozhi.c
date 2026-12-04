@@ -345,6 +345,7 @@ static void render(void) {
   } else if (X.page == CHAT) {
     text("FoloToy", 16, 16, 72, &lv_font_montserrat_14, XZ_UI_ACCENT);
     X.title = text(chat_title(), 93, 12, 100, &ui_font_title, XZ_UI_INK);
+    lv_obj_set_height(X.title, 24); // One line: long nicknames end in dots.
     lv_label_set_long_mode(X.title, LV_LABEL_LONG_DOT);
   } else if (X.page == MENU) {
     char title[48] = "小智设置";

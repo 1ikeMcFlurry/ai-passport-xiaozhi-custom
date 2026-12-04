@@ -186,6 +186,17 @@ int main(int argc, char **argv) {
         ui_xiaozhi_update(&v,NULL);screenshot("radio-return");
         ui_xiaozhi_close();return 0;
     }
+    if(getenv("TITLE_PREVIEW_ONLY")) {
+        // Chat header with the default, a synced nickname, a long one and a missing glyph.
+        ui_xiaozhi_set_battery(72,4);
+        xz_view_t v={.phase=XZ_STANDBY,.avatar=2 /* official theme */,.revision=1};
+        strcpy(v.detail,"按对话开始聊天");
+        ui_xiaozhi_open(&v,NULL);screenshot("title-default");
+        const char *names[]={"小美","Kelly","超级无敌可爱小美","하늘"};
+        const char *files[]={"title-xiaomei","title-latin","title-long","title-hangul"};
+        for(unsigned i=0;i<4;i++){strcpy(v.title,names[i]);ui_xiaozhi_update(&v,NULL);screenshot(files[i]);}
+        ui_xiaozhi_close();return 0;
+    }
     bool factory_boot = getenv("SELFTEST_PREVIEW_ONLY") != NULL;
     // app_main skips navigation and saved-avatar restoration in factory boot.
     if (!factory_boot) lv_group_set_default(lv_group_create());
