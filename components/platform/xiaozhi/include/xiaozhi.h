@@ -32,6 +32,7 @@ typedef struct {
   bool natural_interrupt, output_active, reconnecting_wifi, update_available;
   unsigned volume;
   const char *firmware_version;  // Static version string from the running build.
+  char title[40];                // Assistant nickname shown above the portrait.
   char detail[320], code[24], hotspot[32], password[12];
 } xz_view_t;
 typedef struct {

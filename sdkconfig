@@ -1038,7 +1038,7 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 #
 # Common ESP-related
 #
-CONFIG_ESP_ERR_TO_NAME_LOOKUP=y
+# CONFIG_ESP_ERR_TO_NAME_LOOKUP is not set
 # end of Common ESP-related
 
 #

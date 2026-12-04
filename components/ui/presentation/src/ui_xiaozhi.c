@@ -31,7 +31,7 @@ static const setting_item_t settings_items[] = {
 };
 enum { MENU_COUNT = sizeof settings_items / sizeof settings_items[0], UPDATE_ROW = MENU_COUNT - 2 };
 static struct {
-  lv_obj_t *root, *previous, *portrait, *message, *badge, *radio_meter, *update_dots;
+  lv_obj_t *root, *previous, *portrait, *message, *badge, *title, *radio_meter, *update_dots;
   lv_obj_t *choice[MENU_COUNT], *caption[MENU_COUNT], *icon[MENU_COUNT], *volume_value, *volume_bar;
   lv_timer_t *motion;
   ui_battery_icon_t battery;
@@ -132,6 +132,21 @@ static unsigned chat_control_count(xz_phase_t phase) {
 static lv_obj_t *text(const char *s, int x, int y, int w, const lv_font_t *font,
                       uint32_t color) {
   return ui_theme_text(X.root, s, x, y, w, font, color);
+}
+// The firmware stores well-formed UTF-8. Fall back to 小智 rather than draw
+// blank boxes for a nickname the title font cannot render.
+static const char *chat_title(void) {
+  const unsigned char *p = (const unsigned char *)X.view.title;
+  lv_font_glyph_dsc_t glyph;
+  if (!*p) return "小智";
+  while (*p) {
+    unsigned extra = *p < 0x80 ? 0 : *p < 0xE0 ? 1 : *p < 0xF0 ? 2 : 3;
+    uint32_t cp = extra ? *p & (0x3F >> extra) : *p;
+    for (unsigned k = 1; k <= extra; k++) cp = cp << 6 | (p[k] & 0x3F);
+    if (!lv_font_get_glyph_dsc(&ui_font_title, &glyph, cp, 0)) return "小智";
+    p += extra + 1;
+  }
+  return X.view.title;
 }
 static void center(lv_obj_t *o) {
   lv_obj_set_style_text_align(o, LV_TEXT_ALIGN_CENTER, 0);
@@ -320,7 +335,7 @@ static void render(void) {
   if (X.motion) lv_timer_pause(X.motion);
   X.welcome_drawn = false;
   lv_obj_clean(X.root);
-  X.portrait = X.message = X.badge = X.volume_value = X.volume_bar = X.radio_meter = X.update_dots = NULL;
+  X.portrait = X.message = X.badge = X.title = X.volume_value = X.volume_bar = X.radio_meter = X.update_dots = NULL;
   memset(X.choice, 0, sizeof X.choice); memset(X.caption, 0, sizeof X.caption);
   memset(X.icon, 0, sizeof X.icon);
   if (X.page == CHAT && X.view.phase == XZ_SETUP) {
@@ -329,7 +344,8 @@ static void render(void) {
     text("网络电台", 16, 14, 180, &ui_font_title, XZ_UI_INK);
   } else if (X.page == CHAT) {
     text("FoloToy", 16, 16, 72, &lv_font_montserrat_14, XZ_UI_ACCENT);
-    text("小智", 93, 12, 70, &ui_font_title, XZ_UI_INK);
+    X.title = text(chat_title(), 93, 12, 100, &ui_font_title, XZ_UI_INK);
+    lv_label_set_long_mode(X.title, LV_LABEL_LONG_DOT);
   } else if (X.page == MENU) {
     char title[48] = "小智设置";
     if (X.view.firmware_version)
@@ -639,6 +655,7 @@ void ui_xiaozhi_update(const xz_view_t *v, const companion_portrait_t *art) {
   bool radio_changed = (v->phase==XZ_RADIO)!=(X.view.phase==XZ_RADIO);
   bool controls_changed = chat_control_count(v->phase) != chat_control_count(X.view.phase);
   bool detail_changed = strcmp(X.view.detail, v->detail) != 0;
+  bool title_changed = strcmp(X.view.title, v->title) != 0;
   bool help_changed = X.page == HELP &&
       (has_binding_code(v) != has_binding_code(&X.view) ||
        (has_binding_code(v) && strcmp(v->code, X.view.code)));
@@ -650,6 +667,7 @@ void ui_xiaozhi_update(const xz_view_t *v, const companion_portrait_t *art) {
   }
   X.view = *v;
   X.art = art;
+  if (title_changed && X.title) lv_label_set_text(X.title, chat_title());
   if (notice_changed && X.page == MENU) {
     X.selection = menu_row(selected_action);
     render();

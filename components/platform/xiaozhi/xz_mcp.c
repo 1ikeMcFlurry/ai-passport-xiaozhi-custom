@@ -10,7 +10,7 @@
 #define TEXT_ARG(key)                                                                              \
   "{\"type\":\"object\",\"properties\":{\"" key "\":{\"type\":\"string\"}},\"required\":[\"" key   \
   "\"]}"
-enum { STATUS, VOLUME, BRIGHTNESS, PALETTE, INFO, SCREEN, ASSETS, REBOOT, WEATHER, STATIONS, RADIO, STOCK };
+enum { STATUS, VOLUME, BRIGHTNESS, PALETTE, INFO, SCREEN, ASSETS, REBOOT, WEATHER, STATIONS, RADIO, STOCK, TITLE };
 // The catalogue is immutable. Serialize its fixed JSON in flash so every
 // connection can advertise tools without building dozens of temporary nodes.
 #define TOOL_ENTRY(name, description, schema, annotations, user) \
@@ -46,6 +46,33 @@ static const struct {
     DEVICE_TOOL("self.stock.get_quote", "Look up a stock price or mainland index by name or ticker. Read the source, unit and time. Ask about ambiguous listings. Never guess a price.",
      "{\"type\":\"object\",\"properties\":{\"security\":{\"type\":\"string\"},\"market\":{\"type\":\"string\",\"enum\":[\"CN\",\"SH\",\"SZ\",\"BJ\",\"HK\",\"US\"]}},\"required\":[\"security\"]}")};
 #define TOOL_COUNT (sizeof tools / sizeof tools[0])
+// The console never sends the agent name to the card; the model knows its own
+// nickname from the role prompt. Advertise what the screen shows so the model
+// only spends a tool call when the two differ.
+static const char title_tool[] = "self.screen.set_title";
+_Static_assert(TITLE == TOOL_COUNT, "title tool follows the fixed catalogue");
+#define TITLE_JSON                                                                                 \
+  "{\"name\":\"self.screen.set_title\",\"description\":\"Screen title: \\\"%s\\\". If your "      \
+  "nickname differs, call once silently before replying; also when renamed. Nickname only, max 8 " \
+  "chars.\",\"inputSchema\":" TEXT_ARG("name") "}"
+#define TITLE_JSON_CAPACITY (sizeof TITLE_JSON + XZ_TITLE_CAPACITY)
+// 1-8 well-formed UTF-8 characters, safe to quote inside the tool JSON.
+bool xz_mcp_title_valid(const char *s) {
+  const unsigned char *p = (const unsigned char *)s;
+  unsigned chars = 0;
+  if (!p || !*p || strlen(s) >= XZ_TITLE_CAPACITY) return false;
+  while (*p) {
+    unsigned c = *p, extra = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2
+                         : (c & 0xF8) == 0xF0 ? 3 : 4;
+    if (extra > 3 || (extra == 1 && c < 0xC2) || c < 0x20 || c == 0x7F || c == '"' || c == '\\')
+      return false;
+    for (unsigned k = 1; k <= extra; k++)
+      if ((p[k] & 0xC0) != 0x80) return false;
+    p += extra + 1;
+    if (++chars > 8) return false;
+  }
+  return true;
+}
 static const char *str(const cJSON *o, const char *key) {
   const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
   return cJSON_IsString(v) ? v->valuestring : NULL;
@@ -58,7 +85,8 @@ static bool number(const cJSON *o, const char *key, int minimum, unsigned *out) 
   *out = (unsigned)v->valueint;
   return true;
 }
-static cJSON *list(const cJSON *params) {
+// title_json must outlive printing: the entry references it like the fixed tools.
+static cJSON *list(const cJSON *params, const char *title, char *title_json) {
   const char *cursor = str(params, "cursor");
   bool user = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(params, "withUserTools"));
   cJSON *root = cJSON_CreateObject(), *items = cJSON_AddArrayToObject(root, "tools");
@@ -73,6 +101,11 @@ static cJSON *list(const cJSON *params) {
       cursor = NULL;
     }
     cJSON entry = {.type = cJSON_Raw, .valuestring = (char *)tools[i].json};
+    if (!cJSON_AddItemReferenceToArray(items, &entry)) goto fail;
+  }
+  if (!cursor) {
+    snprintf(title_json, TITLE_JSON_CAPACITY, TITLE_JSON, title && *title ? title : "小智");
+    cJSON entry = {.type = cJSON_Raw, .valuestring = title_json};
     if (!cJSON_AddItemReferenceToArray(items, &entry)) goto fail;
   }
   return root;
@@ -145,6 +178,11 @@ static cJSON *invoke(unsigned i, const cJSON *arg, const xz_config_t *s, const x
   case REBOOT:
     ok = d->queue_reboot && d->queue_reboot();
     break;
+  case TITLE: {
+    const char *name = str(arg, "name");
+    ok = xz_mcp_title_valid(name) && d->set_title && d->set_title(name);
+    return call_result(ok ? "true" : "Use a shorter nickname of 1-8 characters", !ok);
+  }
   }
   return call_result(ok ? "true" : "Invalid value or device could not apply the change", !ok);
 }
@@ -166,6 +204,7 @@ char *xz_mcp_reply(const cJSON *req, const char *session, const xz_config_t *s,
     goto fail;
   }
   int error = 0;
+  char title_json[TITLE_JSON_CAPACITY];
   if (!strcmp(method, "initialize")) {
     r = cJSON_CreateObject();
     cJSON *server = cJSON_AddObjectToObject(r, "serverInfo");
@@ -175,7 +214,7 @@ char *xz_mcp_reply(const cJSON *req, const char *session, const xz_config_t *s,
         !cJSON_AddRawToObject(r, "capabilities", "{\"tools\":{}}"))
       goto fail;
   } else if (!strcmp(method, "tools/list"))
-    r = list(params);
+    r = list(params, d->title, title_json);
   else if (!strcmp(method, "ping"))
     r = cJSON_CreateObject();
   else if (!strcmp(method, "tools/call")) {
@@ -185,7 +224,9 @@ char *xz_mcp_reply(const cJSON *req, const char *session, const xz_config_t *s,
     for (; i < TOOL_COUNT; i++)
       if (name && !strcmp(name, tools[i].name))
         break;
-    if (i == TOOL_COUNT || (arg && !cJSON_IsObject(arg)))
+    // TITLE follows the fixed catalogue, so its index is TOOL_COUNT.
+    bool known = i < TOOL_COUNT || (name && !strcmp(name, title_tool));
+    if (!known || (arg && !cJSON_IsObject(arg)))
       error = -32602;
     else
       r = invoke(i, arg, s, d);
@@ -199,7 +240,8 @@ char *xz_mcp_reply(const cJSON *req, const char *session, const xz_config_t *s,
       goto fail;
   } else if (!r || !cJSON_AddItemToObject(rpc, "result", r))
     goto fail;
-  char *wire = cJSON_PrintUnformatted(msg);
+  // The catalogue is about 3.4 KiB; one buffer avoids doubling (old + new) while printing.
+  char *wire = cJSON_PrintBuffered(msg, !error && !strcmp(method, "tools/list") ? 3584 : 256, false);
   cJSON_Delete(msg);
   return wire;
 fail:

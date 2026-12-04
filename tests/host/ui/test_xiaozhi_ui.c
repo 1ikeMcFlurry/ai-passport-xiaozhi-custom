@@ -544,6 +544,12 @@ int main(void){
     v.phase=XZ_READY;v.restart_required=false;v.avatar=0;v.revision++;
     ui_xiaozhi_open(&v,&face_art);step(0);assert_face(COMPANION_IDLE);
     assert((has_text(lv_screen_active(),"FoloToy") && has_text(lv_screen_active(),"小智")));
+    strcpy(v.title,"小美");ui_xiaozhi_update(&v,&face_art);step(0);
+    assert(has_text(lv_screen_active(),"小美")&&!has_text(lv_screen_active(),"小智"));
+    strcpy(v.title,"超级无敌可爱小美");ui_xiaozhi_update(&v,&face_art);step(0);lv_refr_now(NULL);
+    strcpy(v.title,"\xF0\x9F\x98\x80");ui_xiaozhi_update(&v,&face_art);step(0);
+    assert(has_text(lv_screen_active(),"小智")); // Missing glyphs fall back to the default name.
+    v.title[0]=0;ui_xiaozhi_update(&v,&face_art);step(0);assert(has_text(lv_screen_active(),"小智"));
     step(3399);assert_face(COMPANION_IDLE);step(1);assert_face(COMPANION_BLINK);
     step(140);assert_face(COMPANION_IDLE);
     v.phase=XZ_LISTEN;strcpy(v.detail,"聆听中。。。");v.revision++;ui_xiaozhi_update(&v,&face_art);step(0);assert_face(COMPANION_LISTEN);
