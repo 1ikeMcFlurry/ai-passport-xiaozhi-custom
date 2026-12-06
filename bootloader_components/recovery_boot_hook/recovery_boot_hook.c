@@ -74,6 +74,15 @@ void bootloader_after_init(void)
         try_permanent_recovery("Interrupted install: booting permanent recovery");
         return;
     }
+    {
+        uint32_t req[4];
+        if (bootloader_flash_read(0x6BA000u, req, sizeof(req), true) == ESP_OK &&
+            req[0] == 0x4d495350u && req[1] == ~0x4d495350u &&
+            req[2] < 3u && req[3] == ~req[2]) {
+            try_permanent_recovery("Install requested: booting permanent recovery");
+            return;
+        }
+    }
     if (!has_image_header(APPLICATION_OFFSET)) {
         try_permanent_recovery("No application: booting permanent recovery");
         return;

@@ -17,6 +17,7 @@
 #include "esp_mac.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
+#include "esp_flash.h"
 #include "esp_image_format.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
@@ -718,6 +719,19 @@ static bool has_user_configured_content(void) {
 }
 
 #if PERIPH_DISPLAY
+static atomic_bool s_remote_installer_pending;
+static void remote_installer_task(void *arg) {
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(150));
+    const uint32_t req[4] = { 0x4d495350u, ~0x4d495350u, 0u, ~0u };
+    if (esp_flash_erase_region(NULL, 0x6ba000u, 0x1000u) == ESP_OK &&
+        esp_flash_write(NULL, req, 0x6ba000u, sizeof req) == ESP_OK) {
+        esp_restart();
+    }
+    atomic_store(&s_remote_installer_pending, false);
+    vTaskDelete(NULL);
+}
+
 static void on_ble_connected(void *user) {
     (void)user;
     atomic_store(&s_config_connected, true);
@@ -886,6 +900,28 @@ static void on_cfg_message(uint8_t type, const uint8_t *payload, int len, void *
         return;
     }
 #endif
+    if (type == CFG_MSG_CONTROL) {
+        if (len == 0) {
+            notify_status(CFG_MSG_CONTROL, CFG_ST_ERR_SEQ);
+            return;
+        }
+        if (len != 1 || payload[0] != CFG_CTRL_ENTER_INSTALLER) {
+            notify_status(CFG_MSG_CONTROL, CFG_ST_ERR_UNSUPPORTED);
+            return;
+        }
+        if (atomic_load(&s_jpeg_upload_active) || atomic_load(&s_remote_installer_pending)) {
+            notify_status(CFG_MSG_CONTROL, CFG_ST_ERR_BUSY);
+            return;
+        }
+        atomic_store(&s_remote_installer_pending, true);
+        if (xTaskCreate(remote_installer_task, "ble_inst", 3072, NULL, 5, NULL) != pdPASS) {
+            atomic_store(&s_remote_installer_pending, false);
+            notify_status(CFG_MSG_CONTROL, CFG_ST_ERR_BUSY);
+            return;
+        }
+        notify_status(CFG_MSG_CONTROL, CFG_ST_DONE);
+        return;
+    }
     if (type != CFG_MSG_JSON) {
         ESP_LOGW(TAG, "不支持的消息类型 0x%02X", type);
         notify_status(type, CFG_ST_ERR_UNSUPPORTED);   // 未知类型也要回应,不能静默丢弃

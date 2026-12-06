@@ -54,6 +54,16 @@ static const esp_partition_t *tagged_resident(void) {
     return rec;
 }
 bool ota_resident_present(void) { return tagged_resident() != NULL; }
+bool ota_passport_installer_present(void) {
+    const esp_partition_t *rec = ota_recovery_slot();
+    if (!rec) return false;
+    uint8_t buf[32 + sizeof(esp_app_desc_t)];
+    static const char name[] = "Passport-Play-Installer";
+    return esp_partition_read(rec, 0, buf, sizeof buf) == ESP_OK &&
+           buf[0] == 0xe9 && buf[1] && buf[1] <= 16 && buf[12] == 5 && !buf[13] &&
+           !memcmp(buf + 32, "\x32\x54\xcd\xab", 4) &&
+           !memcmp(buf + 80, name, sizeof name);
+}
 // Locate the SHA-256 appended after the ESP segments, checksum and padding.
 static bool resident_digest(const esp_partition_t **out, size_t *end_out, uint8_t digest[32]) {
     const esp_partition_t *rec = tagged_resident();

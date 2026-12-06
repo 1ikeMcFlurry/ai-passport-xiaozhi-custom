@@ -17,6 +17,8 @@ static const char *TAG = "recovery_sync";
 
 bool xz_recovery_needed(void) {
     if (!XZ_RECOVERY_SIZE || !ota_recovery_slot() || !ota_journal_idle()) return false;
+    // Preserve the universal Passport-Play-Installer when running as a community play.
+    if (ota_passport_installer_present()) return false;
     uint8_t digest[32];
     // The appended digest identifies the image; the full hash catches damage.
     if (!ota_recovery_digest(digest) || memcmp(digest, xz_recovery_tail, sizeof digest)) return true;

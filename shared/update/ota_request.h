@@ -12,6 +12,7 @@ typedef struct {
 #include "esp_partition.h"
 
 bool ota_resident_present(void);
+bool ota_passport_installer_present(void);
 // The resident slot when the card uses the self-update layout, tagged or not.
 const esp_partition_t *ota_recovery_slot(void);
 // The tagged resident's appended SHA-256, read without hashing the image.

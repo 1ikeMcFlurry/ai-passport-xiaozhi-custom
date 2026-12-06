@@ -79,6 +79,8 @@ static inline void hal_config_set_gamescore(hal_config_t *c, const uint8_t *data
 // 0x04 曾为"音频流(实时播放)",因 BLE 中心强制 60ms 间隔带宽不足、效果差已移除,号段保留不复用。
 #define CFG_MSG_AUDIO_CLIP 0x05   // 音频片段写入/替换(存 SPIFFS,离线播放)
 #define CFG_MSG_SCREEN_CAPTURE 0x06   // 屏幕截图分包通知
+#define CFG_MSG_CONTROL        0x07   // 设备控制指令(0x01=远程切入无线安装模式)
+#define CFG_CTRL_ENTER_INSTALLER 0x01
 
 // 状态码
 #define CFG_ST_ACK             0x00   // 该帧已收到(分片传输进行中,非终结)
