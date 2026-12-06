@@ -12,7 +12,7 @@ set(EXTRA_COMPONENT_DIRS
     components/app)
 
 # 固件版本(供 release.py 命名与 esp_app_desc 使用)。发版时按需递增。
-set(PROJECT_VER "2.1.0-xiaozhi.46")
+set(PROJECT_VER "2.1.0-xiaozhi.47")
 
 option(PASSPORT_MINIAPP "Build for the FoloToy mini-program Recovery installer" OFF)
 if(PASSPORT_MINIAPP)
@@ -108,7 +108,6 @@ add_custom_command(
             --catalog "${PROJECT_DIR}/assets/petart_catalog.json"
             --output "${petart_bin}" --catalog-output "${petart_catalog}"
             --size "${petart_size}"
-            --offset "${petart_offset}"
             --body-font "${CMAKE_BINARY_DIR}/companion/body_font.bin"
     DEPENDS "${PROJECT_DIR}/tools/pet_art_pack.py"
             "${PROJECT_DIR}/tools/body_font_pack.py" "${CMAKE_BINARY_DIR}/companion/body_font.bin"
