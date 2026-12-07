@@ -32,6 +32,7 @@ typedef struct {
   bool natural_interrupt, output_active, reconnecting_wifi, update_available;
   unsigned volume;
   const char *firmware_version;  // Static version string from the running build.
+  char title[40];                // Assistant nickname shown above the portrait.
   char detail[320], code[24], hotspot[32], password[12];
 } xz_view_t;
 typedef struct {
@@ -77,6 +78,8 @@ bool xiaozhi_set_natural_interrupt(bool enabled);
 bool xiaozhi_set_volume(unsigned volume);
 void xiaozhi_avatar(unsigned index);
 void xiaozhi_snapshot(xz_view_t *view);
+// Latest fuel-gauge percentage, used to refuse updates on a low battery.
+void xiaozhi_set_battery(int percent);
 typedef struct {
   unsigned frames16, avg16_us, peak16_us, frames24, avg24_us, peak24_us;
   unsigned cpu_mhz, stack_free;

@@ -110,7 +110,7 @@ static void display_task(void *arg)
                 draw_text(self_update ? 225 : 291, hint, INK);
             }
             memset(pixels, 0, WIDTH * 3 * sizeof *pixels);
-            if (status == &row_download || status == &row_ota_verify || status == &row_ota_write || status == &row_done) {
+            if (status == &row_download || status == &row_ota_write || status == &row_done) {
                 unsigned filled = status == &row_done ? 208 : 208 * percent / 100;
                 for (unsigned y = 0; y < 3; ++y)
                     for (unsigned x = 0; x < 208; ++x)
@@ -144,7 +144,7 @@ esp_err_t ui_min_init(void)
 void ui_min_show(const char *status, unsigned percent)
 {
     static const struct { const char *name; const guide_row_t *row; } states[] = {
-        {"OTA WIFI", &row_ota_wifi}, {"OTA VERIFY", &row_ota_verify}, {"OTA WRITE", &row_ota_write},
+        {"OTA WIFI", &row_ota_wifi}, {"OTA WRITE", &row_ota_write},
         {"OTA UNCHANGED", &row_ota_unchanged}, {"OTA RETRY", &row_ota_retry},
         {"WAIT", &row_waiting}, {"WIFI", &row_wifi}, {"WIFI READY", &row_choose},
         {"DOWNLOAD", &row_download}, {"VERIFY", &row_verify}, {"DONE", &row_done}, {"ERROR", &row_error},

@@ -3,6 +3,7 @@
 #include "ui_min.h"
 #include "driver/gpio.h"
 #include "esp_flash.h"
+#include "esp_wifi.h"
 #include "esp_sntp.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -52,6 +53,9 @@ static void update_task(void *arg) {
     // The generic installer can reformat netcfg on error. Self-update must
     // leave user storage intact even if a newer NVS format was detected.
     bool started = nvs_flash_init_partition("netcfg") == ESP_OK && wifi_install_init(wifi_event) == ESP_OK;
+    // Bluetooth is off during self-update, so keep the radio awake for a
+    // faster download. Failure only means the default power saving stays on.
+    if (started) esp_wifi_set_ps(WIFI_PS_NONE);
     for (;;) {
         ui_min_show("OTA WIFI", 0);
         ota_offer_t offer;

@@ -32,11 +32,16 @@ static bool table_valid(const uint8_t *table) {
     return false;
 }
 
-static const esp_partition_t *tagged_resident(void) {
+const esp_partition_t *ota_recovery_slot(void) {
     const esp_partition_t *rec = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, "recovery");
     const esp_partition_t *net = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "netcfg");
     if (!net || net->address != 0x6bc000 || net->size != 0x4000 ||
         !rec || rec->address != 0x6c0000 || rec->size != 0x140000) return NULL;
+    return rec;
+}
+static const esp_partition_t *tagged_resident(void) {
+    const esp_partition_t *rec = ota_recovery_slot();
+    if (!rec) return NULL;
     // Check the hash-appended ESP image without linking another bootloader
     // into the play. The bootloader also verifies the image before jumping.
     uint8_t buf[32 + sizeof(esp_app_desc_t) + sizeof "XIAOZHI-SELF-UPDATE/1"];
@@ -49,13 +54,23 @@ static const esp_partition_t *tagged_resident(void) {
     return rec;
 }
 bool ota_resident_present(void) { return tagged_resident() != NULL; }
-bool ota_recovery_capable(void) {
+bool ota_passport_installer_present(void) {
+    const esp_partition_t *rec = ota_recovery_slot();
+    if (!rec) return false;
+    uint8_t buf[32 + sizeof(esp_app_desc_t)];
+    static const char name[] = "Passport-Play-Installer";
+    return esp_partition_read(rec, 0, buf, sizeof buf) == ESP_OK &&
+           buf[0] == 0xe9 && buf[1] && buf[1] <= 16 && buf[12] == 5 && !buf[13] &&
+           !memcmp(buf + 32, "\x32\x54\xcd\xab", 4) &&
+           !memcmp(buf + 80, name, sizeof name);
+}
+// Locate the SHA-256 appended after the ESP segments, checksum and padding.
+static bool resident_digest(const esp_partition_t **out, size_t *end_out, uint8_t digest[32]) {
     const esp_partition_t *rec = tagged_resident();
-    uint8_t buf[512], expected[32], actual[32];
-    if (!rec || esp_partition_read(rec, 0, buf, 2) != ESP_OK) return false;
-    unsigned segments = buf[1];
+    uint8_t count;
+    if (!rec || esp_partition_read(rec, 1, &count, 1) != ESP_OK) return false;
     size_t end = 24;
-    for (unsigned i = 0; i < segments; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         uint32_t segment[2];
         if (end > rec->size - sizeof segment || esp_partition_read(rec, end, segment, sizeof segment) != ESP_OK)
             return false;
@@ -64,7 +79,21 @@ bool ota_recovery_capable(void) {
         end += segment[1];
     }
     end = (end + 16u) & ~15u; // checksum and ESP padding precede the digest
-    if (end > rec->size - 32 || esp_partition_read(rec, end, expected, 32) != ESP_OK) return false;
+    if (end > rec->size - 32 || esp_partition_read(rec, end, digest, 32) != ESP_OK) return false;
+    *out = rec;
+    *end_out = end;
+    return true;
+}
+bool ota_recovery_digest(uint8_t digest[32]) {
+    const esp_partition_t *rec;
+    size_t end;
+    return resident_digest(&rec, &end, digest);
+}
+bool ota_recovery_capable(void) {
+    const esp_partition_t *rec;
+    uint8_t buf[512], expected[32], actual[32];
+    size_t end;
+    if (!resident_digest(&rec, &end, expected)) return false;
     mbedtls_sha256_context sha;
     mbedtls_sha256_init(&sha);
     bool ok = mbedtls_sha256_starts(&sha, 0) == 0;
@@ -77,22 +106,29 @@ bool ota_recovery_capable(void) {
     return ok;
 }
 
+// Both supported bootloaders contain this hook in their first 4 KiB.
+// An unrelated USB bootloader cannot honor the install journal.
+bool ota_boot_hook_present(void) {
+    static const char hook[] = "Interrupted install: booting permanent recovery";
+    uint8_t window[256 + sizeof hook];
+    for (unsigned at = 0; at < 4096; at += 256) {
+        if (esp_flash_read(NULL, window, at, sizeof window) != ESP_OK) return false;
+        for (unsigned i = 0; i < 256; ++i)
+            if (!memcmp(window+i, hook, sizeof hook - 1)) return true;
+    }
+    return false;
+}
+bool ota_journal_idle(void) {
+    uint32_t marker;
+    return esp_flash_read(NULL, &marker, OTA_JOURNAL, sizeof marker) == ESP_OK && marker == UINT32_MAX;
+}
+
 esp_err_t ota_arm(const char *current, const char *target, const atomic_bool *cancel) {
     int order;
     if (!ota_version_compare(target, current, &order) || order <= 0 || !ota_recovery_capable())
         return ESP_ERR_NOT_SUPPORTED;
     uint32_t marker;
-    // Both supported bootloaders contain this hook in their first 4 KiB.
-    // An unrelated USB bootloader cannot honor the install journal.
-    static const char hook[] = "Interrupted install: booting permanent recovery";
-    uint8_t window[256 + sizeof hook];
-    bool boots_recovery = false;
-    for (unsigned at = 0; at < 4096 && !boots_recovery; at += 256) {
-        if (esp_flash_read(NULL, window, at, sizeof window) != ESP_OK) return ESP_FAIL;
-        for (unsigned i = 0; i < 256; ++i)
-            if (!memcmp(window+i, hook, sizeof hook - 1)) { boots_recovery = true; break; }
-    }
-    if (!boots_recovery) return ESP_ERR_NOT_SUPPORTED;
+    if (!ota_boot_hook_present()) return ESP_ERR_NOT_SUPPORTED;
     esp_err_t err = esp_flash_read(NULL, &marker, OTA_JOURNAL, sizeof marker);
     if (err != ESP_OK || marker != UINT32_MAX) return ESP_ERR_INVALID_STATE;
     uint8_t *table = malloc(OTA_TABLE_BYTES);

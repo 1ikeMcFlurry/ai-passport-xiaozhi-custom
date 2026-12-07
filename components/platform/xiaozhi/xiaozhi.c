@@ -33,6 +33,22 @@
 static xz_config_t config;
 static xz_view_t view, working;
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
+// Written only by the MCP handler on the voice worker; the UI copies it under guard.
+static char screen_title[sizeof view.title] = "小智";
+static bool set_title(const char *name) {
+  if (!xz_mcp_title_valid(name)) return false;
+  if (!strcmp(name, screen_title)) return true; // No Flash write for an unchanged name.
+  nvs_handle_t h;
+  if (nvs_open("xiaozhi", NVS_READWRITE, &h) != ESP_OK) return false;
+  bool saved = nvs_set_str(h, "title", name) == ESP_OK && nvs_commit(h) == ESP_OK;
+  nvs_close(h);
+  if (saved) {
+    taskENTER_CRITICAL(&guard);
+    strcpy(screen_title, name);
+    taskEXIT_CRITICAL(&guard);
+  }
+  return saved;
+}
 static atomic_bool running, cancel, requested_talk;
 // Foreground input can interrupt a metadata probe without ending the voice worker.
 static atomic_bool idle_probe_cancel;
@@ -145,6 +161,7 @@ static void status_origin(xz_phase_t phase, const char *detail, unsigned line) {
 void xiaozhi_snapshot(xz_view_t *out) {
   taskENTER_CRITICAL(&guard);
   *out = view;
+  memcpy(out->title, screen_title, sizeof out->title);
   taskEXIT_CRITICAL(&guard);
   out->firmware_version = XZ_CONSOLE_VERSION;
   out->update_available = xz_update_available();
@@ -172,9 +189,13 @@ void xiaozhi_init(const xz_config_t *c) {
   config = *c;
   nvs_handle_t h;
   uint8_t value = 0, natural = 0;
+  char saved[sizeof screen_title];
+  size_t length = sizeof saved;
   if (nvs_open("xiaozhi", NVS_READONLY, &h) == ESP_OK) {
     nvs_get_u8(h, "avatar", &value);
     nvs_get_u8(h, "natural", &natural);
+    if (nvs_get_str(h, "title", saved, &length) == ESP_OK && xz_mcp_title_valid(saved))
+      strcpy(screen_title, saved);
     nvs_close(h);
   }
   atomic_store(&avatar, value < XZ_AVATARS ? value : 0);
@@ -436,7 +457,8 @@ static void handle_mcp(channel_t *c, const cJSON *j) {
   const char *session=cJSON_IsString(sid)?sid->valuestring:c->session;
   if (strlen(session)>=sizeof c->session || (c->session[0] && session[0] && strcmp(c->session,session))) return;
   xz_mcp_device_t device={xz_theme_queue_url,xz_theme_queue_reboot,xz_theme_set_dark,
-      XZ_CONSOLE_VERSION,xz_theme_address(),XZ_THEME_LIMIT,c->session[0] ? online_tool : NULL};
+      XZ_CONSOLE_VERSION,xz_theme_address(),XZ_THEME_LIMIT,c->session[0] ? online_tool : NULL,
+      screen_title,set_title};
   char *reply=xz_mcp_reply(cJSON_GetObjectItemCaseSensitive(j,"payload"),session,&config,&device);
   if (!reply || !send_text(c,reply)) xz_radio_unqueue();
   cJSON_free(reply);

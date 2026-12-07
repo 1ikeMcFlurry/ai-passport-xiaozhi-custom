@@ -16,9 +16,9 @@ static lv_image_dsc_t frames[COMPANION_COUNT][COMPANION_FACE_COUNT];
 static companion_portrait_t portraits[COMPANION_COUNT];
 extern void passport_bind_body(const uint8_t *data);
 extern void passport_bind_nickname(const uint8_t *data);
-static const char fingerprint[] __attribute__((used)) =
+static const char fingerprint[] __attribute__((used, retain)) =
     "COMPANION-SHA256:" COMPANION_SHA;
-static const char body_fingerprint[] __attribute__((used)) = BODY_FONT_FINGERPRINT;
+static const char body_fingerprint[] __attribute__((used, retain)) = BODY_FONT_FINGERPRINT;
 static const uint8_t body_header[64] = BODY_FONT_HEADER_BYTES;
 static uint32_t u32(const uint8_t *p) {
   return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |

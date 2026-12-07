@@ -29,6 +29,9 @@ static void ui_min_show(const char *s,int n){(void)n;
 static int nvs_flash_init_partition(const char *n){assert(!strcmp(n,"netcfg"));return scenario==3||scenario==4?1:0;}
 #define wifi_event 0
 static int wifi_install_init(int cb){(void)cb;return 0;}
+enum { WIFI_PS_NONE };
+static int power_saving_off;
+static int esp_wifi_set_ps(int mode){assert(mode==WIFI_PS_NONE);++power_saving_off;return 0;}
 static bool wait_wifi(void){++network_queries;return scenario!=1;}
 static bool clock_ready(void){return true;}
 static bool ota_read_offer(ota_offer_t *o){*o=1;return true;}

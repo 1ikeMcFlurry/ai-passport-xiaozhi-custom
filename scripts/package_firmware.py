@@ -52,6 +52,9 @@ def mobile_factory_packages(mini, recovery_path, out, stem, version, community_i
     marker = b'XIAOZHI-SELF-UPDATE/1\0'
     if recovery[288:288 + len(marker)] != marker:
         raise ValueError('Resident does not advertise native XiaoZhi update support')
+    # The app refreshes the card's installer from the website by this digest.
+    if hashlib.sha256(recovery).digest() not in (mini / 'trae_card.bin').read_bytes():
+        raise ValueError('XiaoZhi app was built for a different resident installer')
     flash = json.loads((mini / 'flasher_args.json').read_text())
     table = (mini / flash['partition-table']['file']).read_bytes()
     parts = pack_miniapp.partitions(table)

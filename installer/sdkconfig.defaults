@@ -1,2 +1,7 @@
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../partitions-miniapp.csv"
 CONFIG_PARTITION_TABLE_FILENAME="../partitions-miniapp.csv"
+# Self-update downloads about 5.5 MB. A wider TCP window and Wi-Fi block-ack
+# window keep the link busy; the installer has no audio or UI heap to share.
+CONFIG_LWIP_TCP_WND_DEFAULT=23040
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
+CONFIG_ESP_WIFI_RX_BA_WIN=16

@@ -226,7 +226,70 @@ static char *fixture(const char *folder, const char *name) {
   fclose(f);
   return out;
 }
+static char saved_title[40];
+static bool title_saves_ok = true;
+static unsigned title_saves;
+static bool save_title(const char *name) {
+  ++title_saves;
+  if (!title_saves_ok) return false;
+  snprintf(saved_title, sizeof saved_title, "%s", name);
+  return true;
+}
+static cJSON *title_rpc(const char *json, const char *title) {
+  cJSON *request = cJSON_Parse(json);
+  assert(request);
+  xz_mcp_device_t dev = {.version = "2.1.0.45", .title = title, .set_title = save_title};
+  char *wire = xz_mcp_reply(request, "title-test", &(xz_config_t){0}, &dev);
+  assert(wire);
+  cJSON *obj = cJSON_Parse(wire);
+  assert(obj);
+  cJSON_Delete(request);
+  cJSON_free(wire);
+  return obj;
+}
+static const char *title_description(cJSON *obj) {
+  const cJSON *tool = NULL;
+  cJSON_ArrayForEach(tool, cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetObjectItem(obj, "payload"), "result"), "tools"))
+    if (!strcmp(cJSON_GetObjectItem(tool, "name")->valuestring, "self.screen.set_title"))
+      return cJSON_GetObjectItem(tool, "description")->valuestring;
+  return NULL;
+}
+static bool title_call(const char *args) {
+  char json[256];
+  snprintf(json, sizeof json, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":"
+           "{\"name\":\"self.screen.set_title\",\"arguments\":%s}}", args);
+  cJSON *obj = title_rpc(json, "小智");
+  const cJSON *r = cJSON_GetObjectItem(cJSON_GetObjectItem(obj, "payload"), "result");
+  assert(r);
+  bool ok = !cJSON_IsTrue(cJSON_GetObjectItem(r, "isError"));
+  cJSON_Delete(obj);
+  return ok;
+}
+static void title_cases(void) {
+  const char *list = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}";
+  cJSON *obj = title_rpc(list, NULL);
+  assert(title_description(obj) && strstr(title_description(obj), "title: \"小智\""));
+  cJSON_Delete(obj);
+  obj = title_rpc(list, "Kelly");
+  assert(strstr(title_description(obj), "title: \"Kelly\"") && strstr(title_description(obj), "nickname"));
+  cJSON_Delete(obj);
+  assert(title_call("{\"name\":\"小美\"}") && !strcmp(saved_title, "小美") && title_saves == 1);
+  assert(title_call("{\"name\":\"하늘\"}") && !strcmp(saved_title, "하늘"));
+  assert(!title_call("{\"name\":\"\"}") && !title_call("{\"name\":\"一二三四五六七八九\"}") &&
+         !title_call("{\"name\":\"a\\\"b\"}") && !title_call("{\"name\":\"a\\\\b\"}") &&
+         !title_call("{\"name\":\"a\\nb\"}") && !title_call("{\"name\":7}") && !title_call("{}"));
+  assert(title_saves == 2);
+  title_saves_ok = false;
+  assert(!title_call("{\"name\":\"阿福\"}") && title_saves == 3);
+  title_saves_ok = true;
+  assert(xz_mcp_title_valid("abcdefgh") && !xz_mcp_title_valid("abcdefghi") &&
+         xz_mcp_title_valid("Ash Lee") && !xz_mcp_title_valid(NULL) &&
+         !xz_mcp_title_valid("\xC0\x80") && !xz_mcp_title_valid("\xE5\xB0") &&
+         !xz_mcp_title_valid("\xF8\x88\x80\x80\x80") && !xz_mcp_title_valid("a\x7F"));
+  printf("Screen title tool: list shows the current name, 2 valid saves, 9 rejected inputs\n");
+}
 int main(int argc, char **argv) {
+  title_cases();
   catalog_pressure(false);
   catalog_pressure(true);
   stock_cases();

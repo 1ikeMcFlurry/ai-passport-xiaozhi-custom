@@ -54,6 +54,8 @@ static void platform_lvgl_unlock(void) { unlocks++; }
 static void platform_clicker_set_battery(int percent) {
     clicker_updates++; clicker_pct = percent;
 }
+static int xiaozhi_pct = -1;
+static void xiaozhi_set_battery(int percent) { CHECK(percent == clicker_pct); xiaozhi_pct = percent; }
 static void vTaskDelay(int ticks) {
     CHECK(ticks == BATT_BOOT_RETRY_MS);
     delay_calls++;

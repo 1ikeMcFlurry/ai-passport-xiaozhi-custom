@@ -4,9 +4,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-esp_http_client_handle_t ota_http_open(const char *url, int64_t *length) {
+esp_http_client_handle_t ota_http_open_sized(const char *url, int64_t *length, int buffer_size) {
     esp_http_client_config_t conf = {.url=url, .crt_bundle_attach=esp_crt_bundle_attach,
-        .disable_auto_redirect=true, .timeout_ms=8000, .buffer_size=2048};
+        .disable_auto_redirect=true, .timeout_ms=8000, .buffer_size=buffer_size};
     esp_http_client_handle_t c = esp_http_client_init(&conf);
     if (!c) return NULL;
     if (esp_http_client_open(c, 0) == ESP_OK) {
@@ -15,6 +15,10 @@ esp_http_client_handle_t ota_http_open(const char *url, int64_t *length) {
     }
     esp_http_client_cleanup(c);
     return NULL;
+}
+
+esp_http_client_handle_t ota_http_open(const char *url, int64_t *length) {
+    return ota_http_open_sized(url, length, 2048);
 }
 
 bool ota_http_exact(esp_http_client_handle_t c, void *data, size_t size, const atomic_bool *cancel) {

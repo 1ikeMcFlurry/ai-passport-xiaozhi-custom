@@ -34,7 +34,7 @@ class XiaozhiPreferencesTest(unittest.TestCase):
 #define taskEXIT_CRITICAL(x) ((void)0)
 typedef int nvs_handle_t;
 typedef struct {unsigned (*get_volume)(void*);bool (*set_volume)(void*,unsigned);void *user;} xz_config_t;
-typedef struct {unsigned avatar,volume;bool natural_interrupt,output_active,update_available;const char *firmware_version;} xz_view_t;
+typedef struct {unsigned avatar,volume;bool natural_interrupt,output_active,update_available;const char *firmware_version;char title[40];} xz_view_t;
 static bool xz_update_available(void){return true;}
 static bool xiaozhi_output_active(void){return false;}
 enum { XZ_AVATARS=3 };
@@ -45,6 +45,11 @@ static atomic_bool natural_interrupt;
 static unsigned writes,commits,volume_calls,applied_volume;
 static bool missing=true,open_fail,set_fail,commit_fail,volume_fail;
 static uint8_t disk_natural,staged;
+static char screen_title[40]="小智",staged_title[40];
+static const char *disk_title;
+static bool xz_mcp_title_valid(const char*s){return s&&s[0]&&strlen(s)<40;}
+static int nvs_get_str(nvs_handle_t h,const char*k,char*out,size_t*n){assert(h==1&&!strcmp(k,"title"));if(!disk_title)return -1;size_t need=strlen(disk_title)+1;if(need>*n)return -1;memcpy(out,disk_title,need);*n=need;return 0;}
+static int nvs_set_str(nvs_handle_t h,const char*k,const char*v){assert(h==1&&!strcmp(k,"title"));writes++;strcpy(staged_title,v);return set_fail?-1:0;}
 static void allocation_failure_init(void){}
 static int nvs_open(const char*n,int mode,nvs_handle_t*h){assert(!strcmp(n,"xiaozhi"));(void)mode;*h=1;return open_fail?-1:0;}
 static void nvs_close(nvs_handle_t h){assert(h==1);}
@@ -70,11 +75,18 @@ int main(void){
  assert(!xiaozhi_set_volume(101)&&volume_calls==0);
  assert(xiaozhi_set_volume(60));xiaozhi_snapshot(&out);assert(out.volume==60);
  volume_fail=true;assert(!xiaozhi_set_volume(90));xiaozhi_snapshot(&out);assert(out.volume==60);
+ assert(!strcmp(out.title,"小智"));
+ disk_title="小美";xiaozhi_init(&c);xiaozhi_snapshot(&out);assert(!strcmp(out.title,"小美"));
+ disk_title="";xiaozhi_init(&c);xiaozhi_snapshot(&out);assert(!strcmp(out.title,"小美"));
+ unsigned w=writes;assert(set_title("小美")&&writes==w);
+ assert(set_title("阿福")&&writes==w+1&&!strcmp(staged_title,"阿福"));xiaozhi_snapshot(&out);assert(!strcmp(out.title,"阿福"));
+ set_fail=true;assert(!set_title("小明"));set_fail=false;xiaozhi_snapshot(&out);assert(!strcmp(out.title,"阿福"));
+ assert(!set_title("")&&!strcmp(screen_title,"阿福"));
  return 0;
 }
 '''
         funcs = '\n'.join(function(source, name) for name in
-                          ['xiaozhi_snapshot', 'xiaozhi_init',
+                          ['set_title', 'xiaozhi_snapshot', 'xiaozhi_init',
                            'xiaozhi_set_natural_interrupt', 'xiaozhi_set_volume'])
         run_c(boundary + funcs + cases)
 
