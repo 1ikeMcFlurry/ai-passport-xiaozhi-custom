@@ -21,6 +21,8 @@
 #include "esp_image_format.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
+#include "soc/rtc_cntl_reg.h"
+#include "soc/soc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -2759,8 +2761,12 @@ void app_run(void) {
     bool factory_mode = false;
     bool show_boot_guide = false;
 #if PERIPH_BUTTON
+    // 若常驻 Recovery 在上电时检测到确定键，会通过 RTC_CNTL_STORE0_REG 传递一次性自检标记。
+    const uint32_t factory_magic = 0x46545354u;
+    bool factory_handoff = (REG_READ(RTC_CNTL_STORE0_REG) == factory_magic);
+    if (factory_handoff) REG_WRITE(RTC_CNTL_STORE0_REG, 0);
     // 深睡唤醒时确定键可能仍被按住，不能把它误判成上电自检手势。
-    factory_mode = !woke_from_deep_sleep && (platform_button_boot_index(&board) == 2);
+    factory_mode = !woke_from_deep_sleep && (factory_handoff || platform_button_boot_index(&board) == 2);
     s_factory_mode = factory_mode;   // 置早:on_btn_raw 从第一下按键起就屏蔽业务
     if (factory_mode) ESP_LOGW(TAG, "检测到上电按住确定键 → 进入产测自检模式");
     hal_button_t *btn = platform_create_button(&board);

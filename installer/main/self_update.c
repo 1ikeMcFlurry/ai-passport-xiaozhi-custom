@@ -2,7 +2,11 @@
 #include "wifi_install.h"
 #include "ui_min.h"
 #include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_flash.h"
+#include "esp_log.h"
+#include "soc/rtc_cntl_reg.h"
+#include "soc/soc.h"
 #include "esp_wifi.h"
 #include "esp_sntp.h"
 #include "esp_system.h"
@@ -80,9 +84,74 @@ static void update_task(void *arg) {
     }
 }
 
+enum {
+    FACTORY_BOOT_MAGIC = 0x46545354u, /* "FTST": one-shot handoff via RTC_CNTL_STORE0_REG */
+    BTN_MV_UP_MAX      = 150,         /* UP   (0 ohm):   ~0 mV   -> Recovery */
+    BTN_MV_DOWN_MAX    = 447,         /* DOWN (1k ohm):  ~300 mV -> normal app */
+    BTN_MV_OK_MAX      = 1900,        /* OK   (2.2k ohm): ~595 mV -> Factory self-test */
+};
+extern void factory_display_mode(void);
+
+static int read_boot_button_mv(adc_oneshot_unit_handle_t unit) {
+    long acc = 0;
+    int ok = 0;
+    for (int i = 0; i < 8; ++i) {
+        int raw = 0;
+        if (adc_oneshot_read(unit, ADC_CHANNEL_0, &raw) == ESP_OK) {
+            acc += raw;
+            ++ok;
+        }
+    }
+    return ok ? (int)(acc / ok) * 3300 / 4095 : 3300;
+}
+
+static void check_factory_button_handoff(void) {
+    adc_oneshot_unit_handle_t unit = NULL;
+    adc_oneshot_unit_init_cfg_t ic = { .unit_id = ADC_UNIT_1 };
+    if (adc_oneshot_new_unit(&ic, &unit) != ESP_OK || !unit) return;
+    adc_oneshot_chan_cfg_t cc = { .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT };
+    if (adc_oneshot_config_channel(unit, ADC_CHANNEL_0, &cc) != ESP_OK) {
+        adc_oneshot_del_unit(unit);
+        return;
+    }
+    int mv = read_boot_button_mv(unit);
+    if (mv >= BTN_MV_UP_MAX && mv < BTN_MV_OK_MAX) {
+        bool is_ok = (mv >= BTN_MV_DOWN_MAX);
+        if (is_ok) {
+            REG_WRITE(RTC_CNTL_STORE0_REG, FACTORY_BOOT_MAGIC);
+            ESP_LOGI("factory_handoff", "OK held at boot (%d mV); handing off to factory self-test", mv);
+        } else {
+            ESP_LOGI("factory_handoff", "DOWN held at boot (%d mV); returning to normal app", mv);
+        }
+        bool shown = false;
+        int released = 0;
+        for (int wait_ms = 0; wait_ms < 15000; wait_ms += 20) {
+            int cur_mv = read_boot_button_mv(unit);
+            if (cur_mv >= BTN_MV_OK_MAX) {
+                if (++released >= 3) break;
+            } else {
+                released = 0;
+                if (is_ok && !shown && wait_ms >= 100) {
+                    factory_display_mode();
+                    ui_min_init();
+                    shown = true;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        adc_oneshot_del_unit(unit);
+        esp_restart();
+    }
+    adc_oneshot_del_unit(unit);
+}
+
 extern void __real_app_main(void);
 void __wrap_app_main(void) {
-    if (!ota_pending(&request)) { __real_app_main(); return; }
+    if (!ota_pending(&request)) {
+        check_factory_button_handoff();
+        __real_app_main();
+        return;
+    }
     gpio_set_direction(GPIO_NUM_0, GPIO_MODE_INPUT);
     if (gpio_get_level(GPIO_NUM_0) == 0) {
         vTaskDelay(pdMS_TO_TICKS(1400));
