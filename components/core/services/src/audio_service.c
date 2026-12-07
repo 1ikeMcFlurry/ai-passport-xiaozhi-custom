@@ -78,39 +78,78 @@ int audio_service_record_playback(audio_service_t *s, uint32_t seconds) {
 //   out_peak     : 录音原始峰值幅度(诊断用,可为 NULL)
 //   out_tone_mag : tone_hz 处的幅度(与峰值同量纲,0..32767;产测判据),可为 NULL
 // 成功 0;-2 配置 / -3 内存 / -4 录音 / -5 播放。
+static void audio_fill_tone(int16_t *buf, size_t count, float *phase,
+                            float step, float amplitude) {
+    for (size_t i = 0; i < count; i++) {
+        buf[i] = (int16_t)(amplitude * sinf(*phase));
+        *phase += step;
+        if (*phase >= 2.0f * (float)M_PI) *phase -= 2.0f * (float)M_PI;
+    }
+}
+
 int audio_service_loopback_test(audio_service_t *s, uint32_t tone_hz, uint32_t tone_ms,
                                 int *out_peak, int *out_tone_mag) {
     if (out_peak) *out_peak = -1;
     if (out_tone_mag) *out_tone_mag = -1;
     if (!s->audio) return -1;
 
+    int result = 0;
+    int16_t *tone = NULL;
+    int16_t *mic = NULL;
+    const uint8_t original_volume = (uint8_t)atomic_load(&s->volume);
+    audio_service_set_volume(s, 100);
+    hal_audio_set_out_mute(s->audio, false);
+
     const uint32_t hz = 8000; const uint8_t bits = 16, ch = 1;
-    if (audio_service_configure(s, hz, bits, ch) != 0) return -2;
-    audio_service_set_volume(s, s->volume);
+    if (audio_service_configure(s, hz, bits, ch) != 0) {
+        result = -2;
+        goto done;
+    }
+    audio_service_set_volume(s, 100);
 
     // Alternate TX/RX only on whole DMA blocks. A512-sample chunk leaves a
     // partial120-frame block; while servicing the other direction, IDF may
     // skip that partial block when the completion queue fills. At8kHz/1kHz,
     //120 samples also contain15 complete tone cycles.
     const size_t CHUNK = HAL_AUDIO_DUPLEX_FRAMES;
-    int16_t *tone = malloc(CHUNK * sizeof(int16_t));
-    int16_t *mic  = malloc(CHUNK * sizeof(int16_t));
-    if (!tone || !mic) { free(tone); free(mic); return -3; }
-    const double amp = 2000.0;                        // 约 1/16 满幅:麦克风+ADC 增益高,
-    // 用 8000 会把 ADC 打饱和(peak 削顶),降低驱动才能得到线性可比的 tone_mag。
-    const float dphase = 2.0f * (float)M_PI * (float)tone_hz / (float)hz;
-    float phase = 0.0f;
-    for (size_t i = 0; i < CHUNK; i++) {
-        tone[i] = (int16_t)(amp * sinf(phase));
-        phase += dphase;
-        if (phase >= 2.0f * (float)M_PI) phase -= 2.0f * (float)M_PI;
+    tone = malloc(CHUNK * sizeof(int16_t));
+    mic  = malloc(CHUNK * sizeof(int16_t));
+    if (!tone || !mic) {
+        result = -3;
+        goto done;
     }
 
+    const float dphase = 2.0f * (float)M_PI * (float)tone_hz / (float)hz;
+    float phase = 0.0f;
+
+    // 先播放一段明显的测试音，便于工人确认扬声器确实出声。此阶段读到的
+    // 麦克风数据全部丢弃，后面的低幅度测量段仍使用原来的标定阈值。
+    if (tone_ms >= 1000) {
+        const size_t audible_total = (size_t)hz * tone_ms / 1000;
+        for (size_t off = 0; off < audible_total; off += CHUNK) {
+            size_t wr = 0, discard = 0;
+            audio_fill_tone(tone, CHUNK, &phase, dphase, 12000.0f);
+            if (hal_audio_write(s->audio, tone, sizeof(int16_t) * CHUNK, &wr) != 0 || wr == 0) {
+                result = -5;
+                goto done;
+            }
+            if (hal_audio_read(s->audio, mic, sizeof(int16_t) * CHUNK, &discard) != 0) {
+                result = -4;
+                goto done;
+            }
+        }
+    }
+
+    const double amp = 2000.0;                        // 约 1/16 满幅:麦克风+ADC 增益高,
+    // 用 8000 会把 ADC 打饱和(peak 削顶),降低驱动才能得到线性可比的 tone_mag。
+    phase = 0.0f;
+    audio_fill_tone(tone, CHUNK, &phase, dphase, (float)amp);
+
     // 冲掉全双工 RX 里积压的旧采样(约 0.25s),避免录到过期数据。
-    for (size_t done = 0, flush = hz / 4; done < flush; ) {
+    for (size_t flushed = 0, flush = hz / 4; flushed < flush; ) {
         size_t g = 0;
         if (hal_audio_read(s->audio, mic, sizeof(int16_t) * CHUNK, &g) != 0 || g == 0) break;
-        done += g / 2;
+        flushed += g / 2;
     }
 
     // Goertzel:单频点能量。coeff 只算一次 cosf,循环里只有乘加(C3 无 FPU 也扛得住)。
@@ -119,16 +158,19 @@ int audio_service_loopback_test(audio_service_t *s, uint32_t tone_hz, uint32_t t
     int peak = 0;
     long long sum = 0, sumsq = 0;
     size_t nsamp = 0;
-    const size_t total = (size_t)hz * tone_ms / 1000;
+    const uint32_t measure_ms = tone_ms >= 1000 ? 300 : tone_ms;
+    const size_t total = (size_t)hz * measure_ms / 1000;
 
     for (size_t off = 0; off < total; off += CHUNK) {
         size_t wr = 0;
         if (hal_audio_write(s->audio, tone, sizeof(int16_t) * CHUNK, &wr) != 0 || wr == 0) {
-            free(tone); free(mic); return -5;
+            result = -5;
+            goto done;
         }
         size_t got = 0;
         if (hal_audio_read(s->audio, mic, sizeof(int16_t) * CHUNK, &got) != 0 || got == 0) {
-            free(tone); free(mic); return -4;
+            result = -4;
+            goto done;
         }
         size_t m = got / 2;
         for (size_t i = 0; i < m; i++) {
@@ -156,10 +198,10 @@ int audio_service_loopback_test(audio_service_t *s, uint32_t tone_hz, uint32_t t
     // 该 1kHz 信号是"音一开才出现"(排除环境噪声/DC 偏置)。⚠ 仍无法区分信号来自
     // 声学(喇叭→空气→麦克风)还是共地电气串扰 —— 要区分请在真板上拔喇叭/断麦看 tone_mag 变化。
     hal_audio_set_out_mute(s->audio, true);
-    for (size_t done = 0, flush = hz / 10; done < flush; ) {
+    for (size_t flushed = 0, flush = hz / 10; flushed < flush; ) {
         size_t g = 0;
         if (hal_audio_read(s->audio, mic, sizeof(int16_t) * CHUNK, &g) != 0 || g == 0) break;
-        done += g / 2;
+        flushed += g / 2;
     }
     float b1 = 0.0f, b2 = 0.0f; int bpeak = 0; size_t bn = 0;
     for (size_t off = 0; off < hz / 6; off += CHUNK) {          // ~0.17s 基线
@@ -185,12 +227,18 @@ int audio_service_loopback_test(audio_service_t *s, uint32_t tone_hz, uint32_t t
     if (out_peak) *out_peak = peak;
     if (out_tone_mag) *out_tone_mag = mag;
     printf("[audio] 回环 %uHz | 音开: tone_mag=%d peak=%d rms=%d dc=%d n=%u"
-           " | 静音基线: mag=%d peak=%d n=%u | 音开/基线≈%d\n",
+           " | 静音基线: mag=%d peak=%d n=%u | 音开/基线≈%d | volume=100"
+           " audible_ms=%u measure_ms=%u\n",
            (unsigned)tone_hz, mag, peak, rms, mean, (unsigned)nsamp,
-           bmag, bpeak, (unsigned)bn, bmag > 0 ? mag / bmag : 999);
+           bmag, bpeak, (unsigned)bn, bmag > 0 ? mag / bmag : 999,
+           (unsigned)(tone_ms >= 1000 ? tone_ms : 0), (unsigned)measure_ms);
 
-    free(tone); free(mic);
-    return 0;
+done:
+    if (s->audio) hal_audio_set_out_mute(s->audio, false);
+    audio_service_set_volume(s, original_volume);
+    free(tone);
+    free(mic);
+    return result;
 }
 
 // 内部:分块把 buf 全部写出(回放)。成功 0,失败 -1。

@@ -33,6 +33,8 @@ int  audio_service_selftest(audio_service_t *, uint32_t tone_hz, uint32_t tone_m
 // 录到信号在 tone_hz 处的能量。一次证明扬声器出声 + 麦克风收音,免人工。
 //   out_peak     : 录音原始峰值(诊断用,可 NULL)
 //   out_tone_mag : tone_hz 处幅度(0..32767,产测判据),可 NULL
-// 成功 0;-2 配置 / -3 内存 / -4 录音 / -5 播放。约阻塞 tone_ms。
+// tone_ms >= 1000 时先以 100% 音量和较大数字幅度播放 tone_ms 作为人工听觉确认,
+// 再用原标定幅度测量 300ms。测试期间强制 100% 音量,结束后恢复用户音量。
+// 成功 0;-2 配置 / -3 内存 / -4 录音 / -5 播放。
 int  audio_service_loopback_test(audio_service_t *, uint32_t tone_hz, uint32_t tone_ms,
                                  int *out_peak, int *out_tone_mag);

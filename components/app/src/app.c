@@ -2103,12 +2103,13 @@ static int ft_fmt_audio(char *o, int n, int ret, int mag, int peak, bool *pass) 
                     ret, mag, peak, *pass ? "PASS" : "FAIL");
 }
 
-// 声学自回环:边放 1kHz 300ms 边录,测 1kHz 处能量。ret==0 说明 codec 在 I2C 上有响应,
+// 声学自回环:先用 100% 音量播放 2s 明显测试音,再边放 1kHz 300ms 边录并测能量。
+// 这样现场能直接确认扬声器出声;ret==0 说明 codec 在 I2C 上有响应,
 // 故 AUTO 里可用它的 ret 直接判 ES8311 在位,省掉一次单独的 codec 重配。
 static int ft_run_audio(int *ret, int *mag, int *peak) {
     *ret = -1; *mag = 0; *peak = 0;
 #if PERIPH_AUDIO
-    *ret = audio_service_loopback_test(&s_au, 1000, 300, peak, mag);
+    *ret = audio_service_loopback_test(&s_au, 1000, 2000, peak, mag);
 #endif
     return *ret;
 }
@@ -2395,7 +2396,15 @@ static void run_onboard_selftest(void) {
     char buf[128]; int w; bool p;
     // 音频回环只跑一次;I2C 的 ES8311 复用其 codec 响应(与 AT+TEST? 同口径,免二次配置)
     int a_ret, a_mag, a_peak;
+    if (platform_lvgl_lock(200)) {
+        ui_selftest_prompt("正在播放 2 秒最大音量测试音");
+        platform_lvgl_unlock();
+    }
     ft_run_audio(&a_ret, &a_mag, &a_peak);
+    if (platform_lvgl_lock(200)) {
+        ui_selftest_prompt("");
+        platform_lvgl_unlock();
+    }
     int es8311 = (a_ret != -1 && a_ret != -2);
 
     p = ft_line_info(buf, sizeof buf, &w);                 st_emit_row("INFO", buf, p);
