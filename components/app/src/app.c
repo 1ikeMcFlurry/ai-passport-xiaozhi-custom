@@ -670,12 +670,10 @@ static void capture_orchestration_init(struct _lv_display_t *lvdisp) {
 // 1024 足够:RTTTL 是极紧凑的文本(实测整首马里奥才几百字节),原来 4096×2 是过度分配。
 #define SCORE_MAX 1024
 #define BOOT_RTTTL_KV_KEY "boot_rtttl"
-static uint8_t s_score_rx_buf[SCORE_MAX];
-static uint8_t s_score_play_buf[SCORE_MAX];
+static uint8_t *s_score_rx_buf;
+static uint8_t *s_score_play_buf;
 static int s_score_play_len;
-// 静态初始化 buf/cap:不依赖 app_run 里的 score_rx_init 执行时机,
-// 避免万一初始化未跑到导致 cap=0、任何长度都被判"超长"。
-static score_rx_t s_score_rx = { .buf = s_score_rx_buf, .cap = SCORE_MAX };
+static score_rx_t s_score_rx;
 static SemaphoreHandle_t s_music_sig;
 static SemaphoreHandle_t s_music_idle_sig;
 static SemaphoreHandle_t s_audio_owner;
@@ -708,8 +706,9 @@ static bool has_user_configured_content(void) {
 #endif
 #if PERIPH_AUDIO
     int got = 0;
-    if (s_kv && hal_kv_get(s_kv, BOOT_RTTTL_KV_KEY, s_score_play_buf,
-                           sizeof s_score_play_buf, &got) == 0 && got > 0) {
+    if (s_kv && s_score_play_buf &&
+        hal_kv_get(s_kv, BOOT_RTTTL_KV_KEY, s_score_play_buf,
+                   SCORE_MAX, &got) == 0 && got > 0) {
         audio = rtttl_validate((const char *)s_score_play_buf, got) == 0;
     }
 #endif
@@ -862,6 +861,10 @@ static void on_cfg_message(uint8_t type, const uint8_t *payload, int len, void *
 #endif
 #if PERIPH_AUDIO
     if (type == CFG_MSG_SCORE) {   // RTTTL 乐谱分片
+        if (!s_score_rx.buf) {
+            notify_status(CFG_MSG_SCORE, CFG_ST_ERR_STORAGE);
+            return;
+        }
         int done = 0;
         int st = score_rx_frame(&s_score_rx, payload, len, &done);
         uint8_t ns = (st == 0) ? CFG_ST_ACK
@@ -1259,7 +1262,7 @@ static void mic_passthrough_task(void *arg) {
 // 乐谱播放任务:等信号 → RTTTL 逐音符 → 分块方波合成 → 播放。新曲通过 s_music_interrupt 抢占。
 // 方波合成缓冲放静态区(2KB),不占任务栈:放栈上会与 esp_codec_dev/i2s 驱动的
 // 调用链一起把栈撑爆(实测 4096 栈 + 栈上 block 会触发 Stack protection fault)。
-static int16_t s_music_block[1024];
+static int16_t *s_music_block;
 static void music_player_task(void *arg) {
     (void)arg;
     for (;;) {
@@ -1344,10 +1347,10 @@ static void plays_release_audio(void *user) {
 
 // 开机只播放小程序最后一次成功下发的 RTTTL。无存档或存档损坏都静默跳过。
 static void play_saved_boot_rtttl(void) {
-    if (!s_kv || !s_music_sig || !s_music_task) return;
+    if (!s_kv || !s_music_sig || !s_music_task || !s_score_play_buf) return;
     int got = 0;
     if (hal_kv_get(s_kv, BOOT_RTTTL_KV_KEY, s_score_play_buf,
-                   sizeof s_score_play_buf, &got) != 0 || got <= 0) {
+                   SCORE_MAX, &got) != 0 || got <= 0) {
         ESP_LOGI(TAG, "未配置 RTTTL 开机音乐,跳过播放");
         return;
     }
@@ -1416,7 +1419,7 @@ static bool plays_set_sleep_minutes(void *user, unsigned minutes) {
 // 播一段内置提示音。运行在 NimBLE host 任务:只做复制 + 置标志 + 给信号量,
 // **绝不能在这里合成播放** —— audio_service_play 阻塞写 I2S,会卡死 BLE 协议栈。
 static void play_tone(const char *rtttl) {
-    if (!s_music_sig || !rtttl) return;
+    if (!s_music_sig || !s_score_play_buf || !rtttl) return;
     int n = (int)strlen(rtttl);
     if (n <= 0 || n > SCORE_MAX) return;
     memcpy(s_score_play_buf, rtttl, (size_t)n);
@@ -1812,7 +1815,7 @@ static bool sleep_async_work_finished(void) {
         atomic_store(&s_jpeg_upload_active, false);
     }
 #if PERIPH_AUDIO
-    if (s_score_rx.receiving) score_rx_init(&s_score_rx, s_score_rx_buf, SCORE_MAX);
+    if (s_score_rx.receiving && s_score_rx_buf) score_rx_init(&s_score_rx, s_score_rx_buf, SCORE_MAX);
 #endif
 
     // 截图任务可能正持 LVGL 锁并等待 ACK。先唤醒取消，下一轮确认完全退栈后再关屏。
@@ -2923,19 +2926,32 @@ void app_run(void) {
                  (tok == pdPASS ? "OK" : "创建失败"), (unsigned)esp_get_free_heap_size());
     }
 #elif PERIPH_BLE
-    score_rx_init(&s_score_rx, s_score_rx_buf, SCORE_MAX);
-    s_music_sig = xSemaphoreCreateBinary();
-    s_music_idle_sig = xSemaphoreCreateBinary();
     s_audio_owner = xSemaphoreCreateMutex();
     atomic_store(&s_music_playing, false);
-    // 栈 4096:合成缓冲在静态区,栈只需容纳 esp_codec_dev/i2s 驱动调用链(含换采样率时的
-    // close+open 重配)。真机实测峰值约 2624B(看日志 music_st=剩余水位),留 ~1.4KB 余量。
-    BaseType_t tok = xTaskCreate(music_player_task, "music", 4096, NULL, 5, &s_music_task);
-    ESP_LOGI(TAG, "音频模式=乐谱播放; sig=%p task=%s cap=%d 空闲堆=%u",
-             (void *)s_music_sig, (tok == pdPASS ? "OK" : "创建失败"),
-             s_score_rx.cap, (unsigned)esp_get_free_heap_size());
-    if (!s_music_sig || !s_music_idle_sig)
-        ESP_LOGE(TAG, "音频信号量创建失败(堆不足),乐谱播放/休眠同步不可用");
+    if (!PASSPORT_XIAOZHI_EDITION || factory_mode) {
+        s_score_rx_buf = calloc(1, SCORE_MAX);
+        s_score_play_buf = calloc(1, SCORE_MAX);
+        s_music_block = calloc(1024, sizeof *s_music_block);
+        if (s_score_rx_buf && s_score_play_buf && s_music_block) {
+            score_rx_init(&s_score_rx, s_score_rx_buf, SCORE_MAX);
+            s_music_sig = xSemaphoreCreateBinary();
+            s_music_idle_sig = xSemaphoreCreateBinary();
+            // 栈 4096:合成缓冲不在任务栈上,栈只需容纳 esp_codec_dev/i2s 驱动调用链。
+            BaseType_t tok = (s_music_sig && s_music_idle_sig)
+                ? xTaskCreate(music_player_task, "music", 4096, NULL, 5, &s_music_task)
+                : pdFAIL;
+            ESP_LOGI(TAG, "音频模式=乐谱播放; sig=%p task=%s cap=%d 空闲堆=%u",
+                     (void *)s_music_sig, (tok == pdPASS ? "OK" : "创建失败"),
+                     s_score_rx.cap, (unsigned)esp_get_free_heap_size());
+            if (!s_music_sig || !s_music_idle_sig || tok != pdPASS)
+                ESP_LOGE(TAG, "音频信号量或任务创建失败(堆不足),乐谱播放不可用");
+        } else {
+            ESP_LOGE(TAG, "乐谱缓冲分配失败(堆不足),乐谱播放不可用");
+        }
+    } else {
+        ESP_LOGI(TAG, "小智版跳过闲置乐谱任务以保留 DMA 内存; 空闲堆=%u",
+                 (unsigned)esp_get_free_heap_size());
+    }
 #else
     ESP_LOGW(TAG, "音频已初始化但无播放路径(PERIPH_BLE=0)");
 #endif

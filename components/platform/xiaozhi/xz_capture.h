@@ -5,7 +5,9 @@
 #include "xz_bargein.h"
 typedef struct xz_capture xz_capture_t;
 xz_capture_t *xz_capture_create(void);
+xz_capture_t *xz_capture_create_idle(void);
 bool xz_capture_begin(xz_capture_t *, unsigned rate);
+void xz_capture_suspend(xz_capture_t *);
 /* ES8311 ADC left, DACR right; both arrive in one I2S clocked frame. */
 bool xz_capture_feed(xz_capture_t *, const int16_t *stereo, size_t frames);
 bool xz_capture_triggered(const xz_capture_t *);
