@@ -11,14 +11,16 @@ struct xz_capture {
     uint32_t reported_frames;
     unsigned gaps;
 };
-xz_capture_t *xz_capture_create(void) {
-    xz_bargein_t *b = xz_bargein_create(0);
+static xz_capture_t *create_capture(bool idle) {
+    xz_bargein_t *b = idle ? xz_bargein_create_idle(0) : xz_bargein_create(0);
     if (!b) return NULL;
     xz_capture_t *c = calloc(1, sizeof *c);
     if (!c) { xz_bargein_destroy(b); return NULL; }
     c->detector = b;
     return c;
 }
+xz_capture_t *xz_capture_create(void) { return create_capture(false); }
+xz_capture_t *xz_capture_create_idle(void) { return create_capture(true); }
 bool xz_capture_begin(xz_capture_t *c, unsigned rate) {
     if (!c || !xz_downsample_init(&c->downsample, rate)) return false;
     c->at = 0;
@@ -27,6 +29,9 @@ bool xz_capture_begin(xz_capture_t *c, unsigned rate) {
     memset(c->mic, 0, sizeof c->mic);
     memset(c->reference, 0, sizeof c->reference);
     return xz_bargein_resume(c->detector);
+}
+void xz_capture_suspend(xz_capture_t *c) {
+    if (c) xz_bargein_suspend(c->detector);
 }
 bool xz_capture_feed(xz_capture_t *c, const int16_t *stereo, size_t frames) {
     if (!c || !stereo || !c->downsample.factor) return false;

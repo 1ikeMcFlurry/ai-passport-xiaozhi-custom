@@ -82,11 +82,11 @@ static bool coherent_echo(xz_bargein_t *b, const int16_t *ref, const int16_t *mi
     return false;
 }
 
-xz_bargein_t *xz_bargein_create(unsigned delay) {
+static xz_bargein_t *create_bargein(unsigned delay, bool allocate_echo) {
     if (delay > XZ_BARGEIN_DELAY_MAX) return NULL;
-    /* Reserve the largest contiguous block before the history rings. */
-    xz_echo_t *echo = xz_echo_create();
-    if (!echo) return NULL;
+    /* Reserve the largest contiguous block before the history rings when eager. */
+    xz_echo_t *echo = allocate_echo ? xz_echo_create() : NULL;
+    if (allocate_echo && !echo) return NULL;
     /* This CPU-only history/VAD state never reaches DMA. On C3, keep it in
      * RTC fast RAM so I2S/Wi-Fi retain scarce DMA-capable SRAM. Default malloc
      * prefers SRAM and can strand free RTC memory while a512B DMA request fails.
@@ -108,8 +108,11 @@ xz_bargein_t *xz_bargein_create(unsigned delay) {
     return b;
 }
 
+xz_bargein_t *xz_bargein_create(unsigned delay) { return create_bargein(delay, true); }
+xz_bargein_t *xz_bargein_create_idle(unsigned delay) { return create_bargein(delay, false); }
+
 bool xz_bargein_feed(xz_bargein_t *b, const int16_t *reference, const int16_t *mic) {
-    if (!b || !reference || !mic) return false;
+    if (!b || !b->echo || !reference || !mic) return false;
     int16_t delayed[XZ_ECHO_FRAME], clean[XZ_ECHO_FRAME];
     for (unsigned i = 0; i < XZ_ECHO_FRAME; ++i) {
         delayed[i] = reference[i];
@@ -227,17 +230,29 @@ static bool clear_detection_history(xz_bargein_t *b) {
 }
 bool xz_bargein_resume(xz_bargein_t *b) {
     if (!b) return false;
-    /* Flush the previous turn's sample history while retaining learned acoustic
-     * weights. No allocation and no private samples survive into a new turn. */
-    int16_t zero[XZ_ECHO_FRAME] = {0}, clean[XZ_ECHO_FRAME];
-    for (unsigned i = 0; i < 16; ++i)
-        if (!xz_echo_process(b->echo, zero, zero, clean)) return false;
+    if (!b->echo) {
+        /* Allocate the 12 KiB Speex AEC pool only for an active reply turn. */
+        b->echo = xz_echo_create();
+        if (!b->echo) return false;
+    } else {
+        /* Flush the previous turn's sample history while retaining learned acoustic
+         * weights. No allocation and no private samples survive into a new turn. */
+        int16_t zero[XZ_ECHO_FRAME] = {0}, clean[XZ_ECHO_FRAME];
+        for (unsigned i = 0; i < 16; ++i)
+            if (!xz_echo_process(b->echo, zero, zero, clean)) return false;
+    }
     return clear_detection_history(b);
+}
+void xz_bargein_suspend(xz_bargein_t *b) {
+    if (!b || !b->echo) return;
+    /* Reclaim DMA-capable SRAM outside playback while keeping RTC pre-roll and metrics. */
+    xz_echo_destroy(b->echo);
+    b->echo = NULL;
 }
 bool xz_bargein_discontinuity(xz_bargein_t *b) {
     // Missing samples invalidate the adaptive filter's time history. Reset it
     // cheaply; running many synthetic frames here would itself overrun DMA.
-    return b && xz_echo_reset(b->echo) && clear_detection_history(b);
+    return b && b->echo && xz_echo_reset(b->echo) && clear_detection_history(b);
 }
 void xz_bargein_destroy(xz_bargein_t *b) {
     if (!b) return;

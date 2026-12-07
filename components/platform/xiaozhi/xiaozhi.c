@@ -1110,7 +1110,7 @@ static session_end_t run_session(bool *wifi_up, xz_quiet_t *quiet, unsigned *mis
   esp_opus_dec_close(decoder);decoder=NULL;
   // Optional echo cancellation must not prevent ordinary voice or button
   // interruption when there is room for playback but no echo workspace.
-  if (atomic_load(&natural_interrupt)) capture = xz_capture_create();
+  if (atomic_load(&natural_interrupt)) capture = xz_capture_create_idle();
   last_action = ms(); // Provisioning/binding time is not idle conversation time.
   status(XZ_READY, "正在准备收听");
   atomic_store(&requested_talk, true);
@@ -1180,7 +1180,7 @@ static session_end_t run_session(bool *wifi_up, xz_quiet_t *quiet, unsigned *mis
             cJSON_Delete(j);
             if (xz_radio_queued()) { outcome=SESSION_RADIO; break; }
             if (!atomic_load(&cancel) && !atomic_load(&requested_end) && atomic_load(&natural_interrupt))
-              capture=xz_capture_create();
+              capture=xz_capture_create_idle();
             codec_arena_metric(7);
             last_action=last_audio=ms();
             continue;
@@ -1368,15 +1368,22 @@ static session_end_t run_session(bool *wifi_up, xz_quiet_t *quiet, unsigned *mis
             break;
           }
           audio_heap_metric(1);
-          // Flush the previous DSP turn before enabling the duplex stream:
-          // its synthetic warm-up must not fill the live RX DMA queue.
-          if (capture && !xz_capture_begin(capture, c->rate)) {
-            status(XZ_ERROR, "麦克风暂不可用，请重试"); break;
+          // Allocate/reset the DSP workspace only for this active reply turn.
+          // If internal DMA SRAM is momentarily tight, degrade gracefully to
+          // button interrupt for this turn instead of aborting the session.
+          echo_owned = false;
+          if (capture) {
+            if (!xz_capture_begin(capture, c->rate)) {
+              ESP_LOGW(TAG, "aec_begin_skipped heap=%u largest=%u",
+                       (unsigned)esp_get_free_heap_size(),
+                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+            } else if (hal_audio_set_echo_capture(config.audio, true) != 0) {
+              xz_capture_suspend(capture);
+              status(XZ_ERROR, "麦克风暂不可用，请重试"); break;
+            } else {
+              echo_owned = true;
+            }
           }
-          if (capture && hal_audio_set_echo_capture(config.audio, true) != 0) {
-            status(XZ_ERROR, "麦克风暂不可用，请重试"); break;
-          }
-          echo_owned = capture != NULL;
           reply_level.extra_q8 = 0;
           memset(&audio_timing, 0, sizeof audio_timing);
           capture_peak_us = decode_peak_us = 0;
@@ -1444,6 +1451,7 @@ static session_end_t run_session(bool *wifi_up, xz_quiet_t *quiet, unsigned *mis
         int stopped = audio_owned ? hal_audio_set_echo_capture(config.audio, false) : 0;
         echo_owned = false;
         audio_timing_report(capture, capture_peak_us, decode_peak_us);
+        xz_capture_suspend(capture);
         if (decoder) { codec_metric(2, 4, 0); esp_opus_dec_close(decoder); decoder = NULL; }
         if (audio_owned) config.release_audio(config.user);
         audio_owned = false;
@@ -1489,6 +1497,7 @@ static session_end_t run_session(bool *wifi_up, xz_quiet_t *quiet, unsigned *mis
           int stopped = hal_audio_set_echo_capture(config.audio, false);
           echo_owned = false;
           audio_timing_report(capture, capture_peak_us, decode_peak_us);
+          xz_capture_suspend(capture);
           if (stopped) { status(XZ_ERROR, "麦克风暂不可用，请重试"); break; }
           if (had_echo) ESP_LOGI(TAG, "aec peak_us=%u heap=%u stack_free=%u",
                    (unsigned)capture_peak_us, (unsigned)esp_get_free_heap_size(),

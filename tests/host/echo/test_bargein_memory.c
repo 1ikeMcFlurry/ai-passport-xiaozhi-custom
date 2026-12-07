@@ -9,11 +9,11 @@
 
 typedef union { max_align_t align; struct {size_t size; bool rtc;} value; } header_t;
 static size_t general_used, rtc_used;
-static bool fail_rtc;
+static bool fail_rtc, fail_general;
 static void *allocate(size_t bytes, bool rtc) {
     size_t *used = rtc ? &rtc_used : &general_used;
     size_t capacity = rtc ? 8192 : 14336;
-    if ((rtc && fail_rtc) || bytes > capacity - *used) return NULL;
+    if ((rtc && fail_rtc) || (!rtc && fail_general) || bytes > capacity - *used) return NULL;
     header_t *h = malloc(sizeof *h + bytes);
     assert(h); h->value.size = bytes; h->value.rtc = rtc; *used += bytes;
     memset(h + 1, 0, bytes); return h + 1;
@@ -39,8 +39,35 @@ int main(void) {
         assert(xz_bargein_feed(b, silence, silence));
         xz_bargein_destroy(b); assert(!general_used && !rtc_used);
     }
+    /* Idle create keeps 0 bytes of DMA-capable general SRAM until playback begins,
+     * and suspend returns all general SRAM while preserving RTC pre-roll/metrics. */
+    {
+        xz_bargein_t *b = xz_bargein_create_idle(0);
+        assert(b && general_used == 0 && rtc_used > 4800 && rtc_used < 8192);
+        int16_t silence[64] = {0}, out[64];
+        assert(!xz_bargein_feed(b, silence, silence));
+        for (unsigned turn = 0; turn < 5; ++turn) {
+            assert(xz_bargein_resume(b));
+            assert(general_used > 10000 && general_used <= 14336);
+            assert(xz_bargein_feed(b, silence, silence));
+            xz_bargein_suspend(b);
+            assert(general_used == 0 && rtc_used > 4800);
+            xz_bargein_metrics_t m = {0};
+            assert(xz_bargein_metrics(b, &m) && m.frames == 1);
+            assert(xz_bargein_preroll(b, out, 64) == 64);
+        }
+        fail_general = true;
+        assert(!xz_bargein_resume(b));
+        assert(general_used == 0);
+        fail_general = false;
+        assert(xz_bargein_resume(b));
+        assert(general_used > 10000);
+        xz_bargein_destroy(b);
+        assert(!general_used && !rtc_used);
+    }
     fail_rtc = true;
     assert(!xz_bargein_create(0));
+    assert(!xz_bargein_create_idle(0));
     assert(!general_used && !rtc_used);
     return 0;
 }

@@ -63,6 +63,10 @@ static int kv_set(hal_kv_t *self,const char *key,const void *data,int n){
 static const hal_kv_api_t api={.set=kv_set};static hal_kv_t kv={.api=&api},*s_kv=&kv;
 static score_rx_t s_score_rx;static uint8_t s_score_rx_buf[1024],s_score_play_buf[1024];
 static int s_score_play_len=3,s_music_interrupt;static void *s_music_sig=(void*)1;
+#define pdPASS 1
+static atomic_bool s_remote_installer_pending;
+static void remote_installer_task(void *arg){(void)arg;}
+static int xTaskCreate(void (*fn)(void*),const char *n,unsigned st,void *arg,unsigned pr,void *h){(void)fn;(void)n;(void)st;(void)arg;(void)pr;(void)h;return pdPASS;}
 static jpeg_rx_t s_jpeg_rx;
 static int xSemaphoreGive(void *sig){assert(sig==(void*)1);assert(music_writes==1&&music_len>0);assert(!memcmp(s_score_play_buf,music_blob,(size_t)music_len));assert(s_score_play_len==music_len&&s_music_interrupt==1);queued++;return 1;}
 static void notify_status(uint8_t type,uint8_t status){last_type=type;last_status=status;notices++;}
