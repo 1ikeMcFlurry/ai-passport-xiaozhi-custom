@@ -157,7 +157,7 @@ static bool visit(const char *url, xz_body_fn receive, void *ctx) {
           } else if (n == 0) {
             ok = esp_http_client_is_complete_data_received(client);
             break;
-          } else if (n != -ESP_ERR_HTTP_EAGAIN || esp_timer_get_time() - progress >= 8000000)
+          } else if (n != -ESP_ERR_HTTP_EAGAIN || esp_timer_get_time() - progress >= 12000000)
             break;
         }
       }
