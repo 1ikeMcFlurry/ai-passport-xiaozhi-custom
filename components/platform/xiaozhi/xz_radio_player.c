@@ -1,4 +1,7 @@
 #include "esp_mp3_dec.h"
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "xiaozhi.h"
@@ -41,15 +44,77 @@ typedef struct {
   bool owned;
   atomic_bool failed, network_done, audio_done;
   atomic_uint read_at, write_at;
-  uint8_t ring[8192];
+  uint8_t inline_ring[8192];
+  uint8_t *slabs[8];
+  unsigned slab_count, ring_cap;
   unsigned underruns, stack_free, output_samples;
 #ifdef PASSPORT_TEST_SERVICES
   int64_t network_report;
 #endif
 } player_t;
-static unsigned capacity(const player_t *p) { return sizeof p->ring; }
-static uint8_t *ring_at(player_t *p, unsigned position) {
-  return p->ring + (position & (capacity(p) - 1u));
+enum {
+  RADIO_SLAB_BYTES = 4096u,
+  RADIO_INLINE_SLABS = 2u,
+  RADIO_MAX_SLABS = 8u,
+  RADIO_DMA_RESERVE_BYTES = 26u * 1024u,
+  RADIO_PREFILL_MAX_BYTES = 12u * 1024u,
+};
+static unsigned capacity(const player_t *p) { return p->ring_cap; }
+static void ring_init(player_t *p) {
+  p->slabs[0] = p->inline_ring;
+  p->slabs[1] = p->inline_ring + RADIO_SLAB_BYTES;
+  p->slab_count = RADIO_INLINE_SLABS;
+  /* CPU-only compressed MP3 jitter buffer: use one 4 KiB RTC fast RAM slab
+   * first (zero DMA SRAM cost), then up to five 4 KiB heap slabs while keeping
+   * a strict DMA SRAM floor for radio_audio stack, HTTP/TLS, and Wi-Fi. */
+#ifdef ESP_PLATFORM
+  uint8_t *rtc_slab = heap_caps_malloc(RADIO_SLAB_BYTES, MALLOC_CAP_RTCRAM | MALLOC_CAP_8BIT);
+  if (rtc_slab) p->slabs[p->slab_count++] = rtc_slab;
+  while (p->slab_count < RADIO_MAX_SLABS) {
+    size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (dma_free < RADIO_DMA_RESERVE_BYTES + RADIO_SLAB_BYTES) break;
+    uint8_t *slab = malloc(RADIO_SLAB_BYTES);
+    if (!slab) break;
+    p->slabs[p->slab_count++] = slab;
+  }
+#endif
+  p->ring_cap = p->slab_count * RADIO_SLAB_BYTES;
+}
+static void ring_deinit(player_t *p) {
+  for (unsigned i = RADIO_INLINE_SLABS; i < p->slab_count; ++i) {
+    free(p->slabs[i]);
+    p->slabs[i] = NULL;
+  }
+  p->slab_count = RADIO_INLINE_SLABS;
+  p->ring_cap = RADIO_INLINE_SLABS * RADIO_SLAB_BYTES;
+}
+static void ring_copy_in(player_t *p, unsigned position, const uint8_t *src, size_t n) {
+  unsigned cap = p->ring_cap;
+  while (n) {
+    unsigned pos = position % cap;
+    unsigned idx = pos / RADIO_SLAB_BYTES;
+    unsigned off = pos % RADIO_SLAB_BYTES;
+    size_t take = RADIO_SLAB_BYTES - off;
+    if (take > n) take = n;
+    memcpy(p->slabs[idx] + off, src, take);
+    position += (unsigned)take;
+    src += take;
+    n -= take;
+  }
+}
+static void ring_copy_out(const player_t *p, unsigned position, uint8_t *dst, size_t n) {
+  unsigned cap = p->ring_cap;
+  while (n) {
+    unsigned pos = position % cap;
+    unsigned idx = pos / RADIO_SLAB_BYTES;
+    unsigned off = pos % RADIO_SLAB_BYTES;
+    size_t take = RADIO_SLAB_BYTES - off;
+    if (take > n) take = n;
+    memcpy(dst, p->slabs[idx] + off, take);
+    position += (unsigned)take;
+    dst += take;
+    n -= take;
+  }
 }
 static bool write_pcm(player_t *p, size_t samples) {
   for (size_t i = 0; i < samples; ++i) {
@@ -185,16 +250,14 @@ static void consume(void *arg) {
       p->output_used = 0; // Never resume with an unfaded partial block after silence.
     }
     unsigned prefill = first_fill ? capacity(p) * 3u / 4u : capacity(p) / 2u;
+    if (prefill > RADIO_PREFILL_MAX_BYTES) prefill = RADIO_PREFILL_MAX_BYTES;
     if ((buffering && available < prefill && !finished) || !available) {
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
     buffering = first_fill = false;
     size_t n = available < sizeof chunk ? available : sizeof chunk;
-    size_t pos = read % sizeof p->ring, first = sizeof p->ring - pos;
-    if (first > n) first = n;
-    memcpy(chunk, ring_at(p, read), first);
-    memcpy(chunk + first, ring_at(p, read + first), n - first);
+    ring_copy_out(p, read, chunk, n);
     atomic_store_explicit(&p->read_at, read + n, memory_order_release);
     if (!feed((const char *)chunk, n, p)) break;
   }
@@ -215,11 +278,9 @@ static bool receive(const char *data, size_t n, void *arg) {
     unsigned write = atomic_load_explicit(&p->write_at, memory_order_relaxed);
     unsigned free = capacity(p) - (write - atomic_load_explicit(&p->read_at, memory_order_acquire));
     if (!free) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
-    size_t pos = write % sizeof p->ring, add = sizeof p->ring - pos;
-    if (add > n) add = n;
-    if (add > free) add = free;
-    memcpy(ring_at(p, write), data, add);
-    atomic_store_explicit(&p->write_at, write + add, memory_order_release);
+    size_t add = free < n ? free : n;
+    ring_copy_in(p, write, (const uint8_t *)data, add);
+    atomic_store_explicit(&p->write_at, write + (unsigned)add, memory_order_release);
     data += add; n -= add;
   }
 #ifdef PASSPORT_TEST_SERVICES
@@ -243,13 +304,18 @@ static bool stream_once(const xz_config_t *config, const xz_station_t *station, 
   // Keep the compressed FIFO on the existing stack. The larger TCP window
   // absorbs packets in flight; a second heap FIFO would compete with those
   // packets and the decoder without improving a constrained TCP window.
+  ring_init(p);
   TaskHandle_t audio_task = NULL;
-  if (xTaskCreate(consume, "radio_audio", 6144, p, 7, &audio_task) != pdPASS) return false;
-  ESP_LOGI("xiaozhi", "radio_capacity=%u", capacity(p));
+  if (xTaskCreate(consume, "radio_audio", 6144, p, 7, &audio_task) != pdPASS) {
+    ring_deinit(p);
+    return false;
+  }
+  ESP_LOGI("xiaozhi", "radio_capacity=%u slabs=%u", capacity(p), p->slab_count);
   bool http_ok = xz_http_visit(station->url, receive, p);
   atomic_store_explicit(&p->network_done, true, memory_order_release);
   while (!atomic_load_explicit(&p->audio_done, memory_order_acquire)) vTaskDelay(pdMS_TO_TICKS(2));
   vTaskDelete(audio_task);
+  ring_deinit(p);
   bool cancelled = xz_online_cancelled();
   bool failed = atomic_load(&p->failed) && !cancelled;
   bool ok = http_ok && !failed && p->frames && !cancelled;
@@ -292,10 +358,10 @@ bool xz_radio_stream(const xz_config_t *config, const xz_station_t *station) {
     return result;
   }
 #endif
-  for (unsigned attempt = 0; attempt < 3 && !xz_online_cancelled(); ++attempt) {
+  for (unsigned attempt = 0; attempt < 5 && !xz_online_cancelled(); ++attempt) {
     bool retry = false;
     bool ok = stream_once(config, station, &retry);
-    if (ok || !retry || attempt == 2) return ok;
+    if (ok || !retry || attempt == 4) return ok;
     ESP_LOGI("xiaozhi", "radio_reconnect=%u", attempt + 1);
     // The completed attempt has already joined its task and freed every
     // decoder/socket allocation. Down/next can cancel the short back-off.
