@@ -5,7 +5,7 @@ idf_component_register(SRCS "self_update.c" "ota_download.c" "ota_manifest.c"
                            "${upstream}/install_layout.c" "mobile_display.c"
                        INCLUDE_DIRS "${upstream}" PRIV_INCLUDE_DIRS "${shared}"
                        REQUIRES display_min bt mbedtls nvs_flash spi_flash esp_wifi esp_netif
-                                esp_http_client bootloader_support json esp_driver_gpio app_update esp_timer esp_app_format)
+                                esp_http_client bootloader_support json esp_driver_gpio esp_adc app_update esp_timer esp_app_format)
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=app_main" "-Wl,-u,xz_resident_capability")
 set(font "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/fonts/LXGWWenKai-Medium.ttf")
 set(guide "${CMAKE_CURRENT_BINARY_DIR}/mobile_guide.h")

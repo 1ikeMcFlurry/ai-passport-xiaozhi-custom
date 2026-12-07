@@ -30,6 +30,8 @@ LABELS = {
     "restart": ("卡片即将重启", 15),
     "error": ("操作失败，请在手机上重试", 16),
     "retry": ("网络不可用时可重新选 Wi-Fi", 14),
+    "factory_title": ("产测自检模式", 20),
+    "factory_release": ("请松开确定键进入自检", 15),
 }
 
 

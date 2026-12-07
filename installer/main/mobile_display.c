@@ -20,7 +20,9 @@ static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
 static const guide_row_t *current = &row_waiting;
 static unsigned progress;
 static bool self_update;
+static bool factory_handoff;
 void ota_display_mode(void) { self_update = true; current = &row_ota_wifi; }
+void factory_display_mode(void) { factory_handoff = true; }
 
 static bool on_transfer(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *arg)
 {
@@ -79,7 +81,11 @@ static void draw_wechat_code(void)
 static void display_task(void *arg)
 {
     (void)arg;
-    if (self_update) {
+    if (factory_handoff) {
+        draw_text(120, &row_factory_title, ACCENT);
+        draw_text(160, &row_factory_release, INK);
+        for (;;) vTaskDelay(pdMS_TO_TICKS(500));
+    } else if (self_update) {
         draw_text(20, &row_ota_title, INK);
         draw_text(65, &row_ota_project, INK);
     } else {
